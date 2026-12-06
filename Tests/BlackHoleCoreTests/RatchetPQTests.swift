@@ -384,6 +384,29 @@ final class RatchetPQTests: XCTestCase {
         for st in [i, r] { XCTAssertNil(st.pqSeed); XCTAssertNil(st.pqPeerPub) }
     }
 
+    /// Chaves trocadas no pareamento, mas UM lado com o PQ desligado: o outro eleva mesmo assim, e
+    /// o desligado tem de conseguir ler (a semente que gerou a pública entregue fica guardada).
+    func testPairing_oneSideOff_stillDelivers() throws {
+        for offIsInitiator in [true, false] {
+            let (aSK, aPK) = SecureMessage.generateIdentity()
+            let (bSK, bPK) = SecureMessage.generateIdentity()
+            let aIsInitiator = lexLess(bPK, aPK)
+            let aSeed = try XWing.generateSeed(), bSeed = try XWing.generateSeed()
+            let a = try DoubleRatchet.initialize(identityPrivateKey: aSK, identityPublicKey: aPK, peerIdentityPublicKey: bPK,
+                                                 postQuantum: aIsInitiator != offIsInitiator,
+                                                 pqSeed: aSeed, peerPQPublicKey: try XWing.publicKey(seed: bSeed))
+            let b = try DoubleRatchet.initialize(identityPrivateKey: bSK, identityPublicKey: bPK, peerIdentityPublicKey: aPK,
+                                                 postQuantum: aIsInitiator == offIsInitiator,
+                                                 pqSeed: bSeed, peerPQPublicKey: try XWing.publicKey(seed: aSeed))
+            var (i, r) = aIsInitiator ? (a, b) : (b, a)
+            for k in 0..<4 {
+                XCTAssertEqual(try dec(try enc("i\(k)", &i), &r), "i\(k)", "desligado=iniciador? \(offIsInitiator)")
+                XCTAssertEqual(try dec(try enc("r\(k)", &r), &i), "r\(k)", "desligado=iniciador? \(offIsInitiator)")
+            }
+            XCTAssertNotEqual(DoubleRatchet.postQuantumStatus(i), .classical, "um lado elevou: a raiz tem segredo do KEM")
+        }
+    }
+
     func testPairing_rejectsBadSizes() throws {
         let (aSK, aPK) = SecureMessage.generateIdentity()
         let (_, bPK) = SecureMessage.generateIdentity()

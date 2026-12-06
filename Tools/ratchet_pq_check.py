@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""
+ratchet_pq_check.py — verificação INDEPENDENTE do ratchet BLKH01E, incluindo a elevação
+pós-quântica (X-Wing).
+
+Escrito só a partir da documentação do formato (RatchetSession.swift: "FORMATO DE FIO v1",
+"EXTENSÃO v1" e "FORMATO DE FIO v2") e da especificação do X-Wing
+(draft-connolly-cfrg-xwing-kem). Nenhuma linha vem do código Swift, e nenhuma biblioteca é a
+do app:
+
+  - `cryptography` (PyCA)  → X25519, HKDF-SHA256, HMAC-SHA256, ChaCha20-Poly1305
+  - `kyber-py`             → ML-KEM-768 em Python puro (o X-Wing é montado AQUI, por cima)
+  - hashlib (stdlib)       → SHAKE256 e SHA3-256 do X-Wing
+
+Se este script conversa com o binário Swift nos dois sentidos, eleva junto com ele e os dois
+abrem tudo, o formato faz o que a documentação promete.
+
+Resumo do formato:
+  bloco   = "BLKH01E.<v>.<base64url(header || nonce(12) || ct || tag(16))>"
+  header  v1 = "BHR1" | 0x01 | dhPub(32) | PN u32BE | N u32BE                      [45 B]
+  header  v2 = "BHR1" | 0x02 | dhPub(32) | PN u32BE | N u32BE | ct_kem(1120)       [1165 B]
+  AAD     = header inteiro
+  claro   = u32BE(len) || mensagem || [registros de extensão] || zeros
+            tamanho = teto256(4 + len) + teto256(len(extensão))
+  registro de extensão = 0xB1 | tipo | u16BE(tamanho) | valor ;  tipo 0x01 = pública X-Wing (1216)
+  SK      = HKDF(ikm=X25519(idA,idB), salt="BLKH01E/ratchet-sk-v1", info=pkMenor||pkMaior, 32)
+  raiz    = HKDF(ikm=DH,        salt=RK, info="BLKH01E/ratchet-rk-v1",    64) → RK'(32) || CK(32)
+  raiz PQ = HKDF(ikm=DH || ss,  salt=RK, info="BLKH01E/ratchet-rk-pq-v1", 64)
+  cadeia  = MK = HMAC(CK, 0x01) ; CK' = HMAC(CK, 0x02)
+  papel   = a pública de identidade MAIOR (ordem de bytes) inicia.
+
+Uso:
+  pip install cryptography kyber-py==1.2.0
+  python3 Tools/ratchet_pq_check.py selftest
+  python3 Tools/ratchet_pq_check.py interop <caminho do rcli>     # ver Tools/ratchet-cli
+  python3 Tools/ratchet_pq_check.py vectors                       # gera fixtures congeladas (JSON)
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+
+from cryptography.hazmat.primitives import serialization as ser
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from kyber_py.ml_kem import ML_KEM_768
+
+RAW = dict(encoding=ser.Encoding.Raw, format=ser.PublicFormat.Raw)
+
+
+# ---------- X25519 ----------
+
+def x_pub(sk: bytes) -> bytes:
+    return X25519PrivateKey.from_private_bytes(sk).public_key().public_bytes(**RAW)
+
+
+def x_dh(sk: bytes, pk: bytes) -> bytes:
+    return X25519PrivateKey.from_private_bytes(sk).exchange(X25519PublicKey.from_public_bytes(pk))
+
+
+# ---------- X-Wing, a partir da especificação ----------
+
+XWING_LABEL = bytes.fromhex("5c2e2f2f5e5c")          # "\.//^\"
+XWING_PK, XWING_CT = 1216, 1120
+
+
+def xwing_expand(seed: bytes):
+    """seed(32) → SHAKE256(96) → (d, z) do ML-KEM-768 e a privada X25519."""
+    assert len(seed) == 32
+    e = hashlib.shake_256(seed).digest(96)
+    pk_m, sk_m = ML_KEM_768._keygen_internal(e[0:32], e[32:64])
+    sk_x = e[64:96]
+    return sk_m, sk_x, pk_m, x_pub(sk_x)
+
+
+def xwing_public_key(seed: bytes) -> bytes:
+    _, _, pk_m, pk_x = xwing_expand(seed)
+    return pk_m + pk_x
+
+
+def _xwing_combine(ss_m, ss_x, ct_x, pk_x) -> bytes:
+    return hashlib.sha3_256(ss_m + ss_x + ct_x + pk_x + XWING_LABEL).digest()
+
+
+def xwing_encapsulate(pk: bytes):
+    assert len(pk) == XWING_PK
+    pk_m, pk_x = pk[:1184], pk[1184:]
+    ek_x = os.urandom(32)
+    ct_x, ss_x = x_pub(ek_x), x_dh(ek_x, pk_x)
+    ss_m, ct_m = ML_KEM_768.encaps(pk_m)
+    return _xwing_combine(ss_m, ss_x, ct_x, pk_x), ct_m + ct_x
+
+
+def xwing_decapsulate(ct: bytes, seed: bytes) -> bytes:
+    assert len(ct) == XWING_CT
+    sk_m, sk_x, _, pk_x = xwing_expand(seed)
+    ct_m, ct_x = ct[:1088], ct[1088:]
+    return _xwing_combine(ML_KEM_768.decaps(sk_m, ct_m), x_dh(sk_x, ct_x), ct_x, pk_x)
+
+
+# ---------- KDFs e fio ----------
+
+MAGIC = b"BHR1"
+SK_SALT = b"BLKH01E/ratchet-sk-v1"
+RK_INFO = b"BLKH01E/ratchet-rk-v1"
+RK_INFO_PQ = b"BLKH01E/ratchet-rk-pq-v1"
+EXT_MARK, EXT_PQ_KEY = 0xB1, 0x01
+MAX_SKIP = 100
+
+
+def hkdf(ikm, salt, info, n):
+    return HKDF(algorithm=SHA256(), length=n, salt=salt, info=info).derive(ikm)
+
+
+def kdf_rk(rk, dh_out, ss=None):
+    out = hkdf(dh_out, rk, RK_INFO, 64) if ss is None else hkdf(dh_out + ss, rk, RK_INFO_PQ, 64)
+    return out[:32], out[32:]
+
+
+def kdf_ck(ck):
+    return hmac.new(ck, b"\x01", hashlib.sha256).digest(), hmac.new(ck, b"\x02", hashlib.sha256).digest()
+
+
+def up256(n):
+    return (n + 255) // 256 * 256
+
+
+def pad(pt: bytes, ext: bytes = b"") -> bytes:
+    body = struct.pack(">I", len(pt)) + pt
+    target = up256(len(body)) + up256(len(ext))
+    body += ext
+    return body + b"\x00" * (target - len(body))
+
+
+def unpad(padded: bytes):
+    (n,) = struct.unpack(">I", padded[:4])
+    assert 4 + n <= len(padded)
+    return padded[4:4 + n], padded[4 + n:]
+
+
+def ext_records(ext: bytes):
+    out, i = [], 0
+    while len(ext) - i >= 4 and ext[i] == EXT_MARK:
+        (n,) = struct.unpack(">H", ext[i + 2:i + 4])
+        if len(ext) - (i + 4) < n:
+            break
+        out.append((ext[i + 1], ext[i + 4:i + 4 + n]))
+        i += 4 + n
+    return out
+
+
+def b64u(d):
+    return base64.urlsafe_b64encode(d).decode().rstrip("=")
+
+
+def unb64u(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+class Undecryptable(Exception):
+    pass
+
+
+class Ratchet:
+    """Sessão de um lado. `pq=False` é o cliente clássico (nunca anuncia, nunca eleva)."""
+
+    def __init__(self, id_sk, id_pk, peer_pk, pq=True, pq_seed=None, peer_pq_pk=None, dh_sk=None):
+        shared = x_dh(id_sk, peer_pk)
+        lo, hi = sorted([id_pk, peer_pk])
+        sk = hkdf(shared, SK_SALT, lo + hi, 32)
+        self.pq, self.seed, self.peer_pq = pq, pq_seed, peer_pq_pk
+        self.ct = None                       # texto cifrado do KEM da cadeia de envio atual
+        self.sent = self.recv = False        # elevamos / o par elevou
+        self.paired = pq and pq_seed is not None and peer_pq_pk is not None
+        self.skipped = {}
+        self.ns = self.nr = self.pn = 0
+        self.ckr = None
+        if id_pk > peer_pk:                  # iniciador
+            self.dhs = dh_sk or os.urandom(32)
+            self.dhr = peer_pk
+            dh_out = x_dh(self.dhs, peer_pk)
+            if pq and peer_pq_pk is not None:
+                ss, self.ct = xwing_encapsulate(peer_pq_pk)
+                self.rk, self.cks = kdf_rk(sk, dh_out, ss)
+                self.sent, self.peer_pq = True, None
+            else:
+                self.rk, self.cks = kdf_rk(sk, dh_out)
+        else:                                # respondedor
+            self.dhs, self.dhr, self.rk, self.cks = id_sk, None, sk, None
+
+    # --- enviar ---
+    def encrypt(self, pt: bytes) -> str:
+        assert self.cks is not None, "respondedor ainda não recebeu a 1ª mensagem"
+        mk, self.cks = kdf_ck(self.cks)
+        ext = b""
+        if self.pq and not self.recv and not self.paired:
+            if self.seed is None:
+                self.seed = os.urandom(32)
+            pk = xwing_public_key(self.seed)
+            ext = bytes([EXT_MARK, EXT_PQ_KEY]) + struct.pack(">H", len(pk)) + pk
+        ver = 1 if self.ct is None else 2
+        header = MAGIC + bytes([ver]) + x_pub(self.dhs) + struct.pack(">II", self.pn, self.ns) + (self.ct or b"")
+        nonce = os.urandom(12)
+        sealed = nonce + ChaCha20Poly1305(mk).encrypt(nonce, pad(pt, ext), header)
+        self.ns += 1
+        return f"BLKH01E.{ver}.{b64u(header + sealed)}"
+
+    # --- receber ---
+    @staticmethod
+    def _open(sealed, mk, header):
+        try:
+            return unpad(ChaCha20Poly1305(mk).decrypt(sealed[:12], sealed[12:], header))
+        except Exception:
+            raise Undecryptable()
+
+    def _skip(self, until):
+        if until <= self.nr:
+            return
+        if until - self.nr > MAX_SKIP or self.ckr is None:
+            raise Undecryptable()
+        while self.nr < until:
+            mk, self.ckr = kdf_ck(self.ckr)
+            self.skipped[(self.dhr, self.nr)] = mk
+            self.nr += 1
+
+    def _absorb(self, ext):
+        if not self.pq:
+            return
+        for typ, val in ext_records(ext):
+            if typ == EXT_PQ_KEY and len(val) == XWING_PK and not self.sent:
+                self.peer_pq = val
+
+    def decrypt(self, block: str) -> bytes:
+        p = unb64u(block.split(".")[2])
+        assert p[:4] == MAGIC
+        ver = p[4]
+        hlen = {1: 45, 2: 45 + XWING_CT}[ver]
+        dh_pub, (pn, n) = p[5:37], struct.unpack(">II", p[37:45])
+        ct = p[45:hlen] if ver == 2 else None
+        header, sealed = p[:hlen], p[hlen:]
+
+        if (dh_pub, n) in self.skipped:
+            pt, ext = self._open(sealed, self.skipped[(dh_pub, n)], header)
+            del self.skipped[(dh_pub, n)]
+            self._absorb(ext)
+            return pt
+
+        snap = dict(self.__dict__, skipped=dict(self.skipped))     # só comita se abrir
+        try:
+            new_chain = dh_pub != self.dhr
+            if new_chain:
+                self._skip(pn)
+                self.pn, self.ns, self.nr, self.dhr = self.ns, 0, 0, dh_pub
+                dh_out = x_dh(self.dhs, dh_pub)
+                if ct is not None:                                   # metade de recepção, elevada
+                    if self.recv or self.seed is None:
+                        raise Undecryptable()
+                    ss = xwing_decapsulate(ct, self.seed)
+                    self.rk, self.ckr = kdf_rk(self.rk, dh_out, ss)
+                    self.recv, self.seed = True, None
+                else:
+                    self.rk, self.ckr = kdf_rk(self.rk, dh_out)
+            self._skip(n)
+            if self.ckr is None:
+                raise Undecryptable()
+            mk, nxt = kdf_ck(self.ckr)
+            pt, ext = self._open(sealed, mk, header)
+            self.ckr = nxt
+            self.nr += 1
+            self._absorb(ext)
+            if new_chain:                                            # metade de envio, DEPOIS de abrir
+                self.dhs = os.urandom(32)
+                dh_out = x_dh(self.dhs, self.dhr)
+                self.ct = None
+                if self.pq and not self.sent and self.peer_pq is not None:
+                    ss, self.ct = xwing_encapsulate(self.peer_pq)
+                    self.rk, self.cks = kdf_rk(self.rk, dh_out, ss)
+                    self.sent, self.peer_pq = True, None
+                else:
+                    self.rk, self.cks = kdf_rk(self.rk, dh_out)
+            return pt
+        except Exception:
+            self.__dict__.update(snap)
+            raise
+
+
+# ---------- verificações ----------
+
+def gen_identity():
+    sk = os.urandom(32)
+    return sk, x_pub(sk)
+
+
+def py_pair(pq_i=True, pq_r=True):
+    (ask, apk), (bsk, bpk) = gen_identity(), gen_identity()
+    a, b = Ratchet(ask, apk, bpk, pq=pq_i if apk > bpk else pq_r), Ratchet(bsk, bpk, apk, pq=pq_r if apk > bpk else pq_i)
+    return (a, b) if apk > bpk else (b, a)
+
+
+def check_xwing_kats():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xwing-test-vectors.json")
+    vectors = json.load(open(path))
+    for v in vectors:
+        seed = bytes.fromhex(v["seed"])
+        assert xwing_public_key(seed) == bytes.fromhex(v["pk"])
+        assert xwing_decapsulate(bytes.fromhex(v["ct"]), seed) == bytes.fromhex(v["ss"])
+    print(f"  X-Wing: {len(vectors)}/{len(vectors)} vetores publicados do draft")
+
+
+def selftest():
+    check_xwing_kats()
+    i, r = py_pair()
+    m1 = i.encrypt(b"oi"); assert m1.startswith("BLKH01E.1.") and r.decrypt(m1) == b"oi"
+    m2 = r.encrypt(b"ola"); assert m2.startswith("BLKH01E.2.") and i.decrypt(m2) == b"ola"
+    m3 = i.encrypt(b"x"); assert m3.startswith("BLKH01E.2.") and r.decrypt(m3) == b"x"
+    m4 = r.encrypt(b"y"); assert m4.startswith("BLKH01E.1.") and i.decrypt(m4) == b"y"
+    assert len(unb64u(m4.split(".")[2])) == 329 and i.seed is None and r.seed is None
+    i, r = py_pair(pq_r=False)
+    assert r.decrypt(i.encrypt(b"a")) == b"a" and i.decrypt(r.encrypt(b"b")) == b"b"
+    print("  ratchet Python↔Python: elevação e par clássico OK")
+
+
+class Swift:
+    """Um lado da conversa rodando no binário Swift (Tools/ratchet-cli), estado em arquivo."""
+
+    def __init__(self, rcli, path, sk, pk, peer_pk):
+        self.rcli, self.path = rcli, path
+        self._run("init", sk.hex(), pk.hex(), peer_pk.hex(), path)
+
+    def _run(self, *a):
+        p = subprocess.run([self.rcli, *a], capture_output=True, text=True)
+        if p.returncode != 0:
+            raise Undecryptable(p.stdout.strip())
+        return p.stdout.strip()
+
+    def encrypt(self, pt: bytes) -> str:
+        return self._run("enc", self.path, pt.decode())
+
+    def decrypt(self, block: str) -> bytes:
+        return self._run("dec", self.path, block).encode()
+
+
+def interop(rcli):
+    check_xwing_kats()
+    total = 0
+    for seed in range(8):
+        rng = random.Random(seed)
+        for python_initiates in (True, False):
+            with tempfile.TemporaryDirectory() as d:
+                while True:
+                    (ask, apk), (bsk, bpk) = gen_identity(), gen_identity()
+                    if apk > bpk:
+                        break
+                # a = iniciador, b = respondedor
+                if python_initiates:
+                    i, r = Ratchet(ask, apk, bpk), Swift(rcli, f"{d}/r.json", bsk, bpk, apk)
+                else:
+                    i, r = Swift(rcli, f"{d}/i.json", ask, apk, bpk), Ratchet(bsk, bpk, apk)
+                versions = []
+                for k in range(5):
+                    for s, t, who in ((i, r, "i"), (r, i, "r")):
+                        burst = []
+                        for j in range(rng.randint(1, 3)):
+                            text = f"s{seed}-{who}{k}.{j}".encode()
+                            block = s.encrypt(text)
+                            burst.append((text, block))
+                            versions.append(block.split(".")[1])
+                        rng.shuffle(burst)
+                        for text, block in burst:
+                            got = t.decrypt(block)
+                            assert got == text, (seed, python_initiates, text, got)
+                            total += 1
+                assert "2" in versions, "a conversa tinha de elevar"
+                assert versions[-1] == "1", "e voltar ao v1 depois"
+                py = i if python_initiates else r
+                assert py.sent and py.recv and py.seed is None
+    print(f"  Python↔Swift: {total} mensagens, 8 sementes x 2 papéis, com elevação nos dois sentidos")
+
+
+def vectors():
+    """Fixtures congeladas para FrozenVectorTests: o Swift é o RESPONDEDOR (determinístico: o par
+    de ratchet inicial dele é a própria identidade) e abre blocos feitos AQUI."""
+    def fixed(tag):
+        return hashlib.sha256(b"BLKH01E frozen ratchet vector / " + tag).digest()
+    i_sk, r_sk = fixed(b"initiator id"), fixed(b"responder id")
+    i_pk, r_pk = x_pub(i_sk), x_pub(r_sk)
+    if i_pk < r_pk:                          # o Python tem de ser o iniciador (pública maior)
+        i_sk, r_sk, i_pk, r_pk = r_sk, i_sk, r_pk, i_pk
+    assert i_pk > r_pk
+    i_seed, r_seed = fixed(b"initiator kem seed"), fixed(b"responder kem seed")
+    out = {"responderSK": r_sk.hex(), "responderPK": r_pk.hex(), "initiatorPK": i_pk.hex(),
+           "responderSeed": r_seed.hex(), "initiatorPQPublicKeySHA256": hashlib.sha256(xwing_public_key(i_seed)).hexdigest()}
+    classic = Ratchet(i_sk, i_pk, r_pk, pq=False, dh_sk=fixed(b"dh classic"))
+    out["v1"] = [classic.encrypt("ratchet v1 congelado 🕳️".encode()), classic.encrypt(b"segunda da cadeia")]
+    adv = Ratchet(i_sk, i_pk, r_pk, pq=True, pq_seed=i_seed, dh_sk=fixed(b"dh advert"))
+    out["v1ext"] = [adv.encrypt("v1 com chave X-Wing na área de extensão".encode())]
+    paired = Ratchet(i_sk, i_pk, r_pk, pq=True, pq_seed=i_seed, peer_pq_pk=xwing_public_key(r_seed),
+                     dh_sk=fixed(b"dh paired"))
+    out["v2"] = [paired.encrypt("ratchet v2 congelado, elevado desde a 1ª".encode()), paired.encrypt(b"segunda da cadeia elevada")]
+    # confere aqui mesmo antes de entregar
+    for key, kw in (("v1", dict(pq=False)), ("v1ext", dict(pq=True)),
+                    ("v2", dict(pq=True, pq_seed=r_seed, peer_pq_pk=xwing_public_key(i_seed)))):
+        rr = Ratchet(r_sk, r_pk, i_pk, **kw)
+        for b in reversed(out[key]):
+            rr.decrypt(b)
+    print(json.dumps(out, indent=1))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "selftest":
+        selftest()
+    elif cmd == "interop" and len(sys.argv) == 3:
+        interop(sys.argv[2])
+    elif cmd == "vectors":
+        vectors()
+    else:
+        print(__doc__)
+        sys.exit(1)
+    if cmd != "vectors":
+        print("OK")
+
+
+if __name__ == "__main__":
+    main()

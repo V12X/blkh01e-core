@@ -64,6 +64,12 @@ final class RatchetPropertyTests: XCTestCase {
     func testPostCompromise_healsAfterFullRoundTrip() throws {
         var (i, r) = makePair()
         XCTAssertEqual(try dec(try enc("pré", &i), &r), "pré")
+        // Regime PERMANENTE: deixa a elevação pós-quântica terminar antes do comprometimento. Depois
+        // dela não há mais material de KEM em jogo, e a janela abaixo é a do Double Ratchet clássico
+        // (a elevação é uma mistura por direção, não uma catraca PQ contínua). O que acontece com um
+        // clone tirado DURANTE a elevação está em RatchetPQTests.
+        XCTAssertEqual(try dec(try enc("r1", &r), &i), "r1")
+        XCTAssertEqual(try dec(try enc("i2", &i), &r), "i2")
         var stolen = r                                   // ── comprometimento aqui ──
 
         // Janela documentada: a próxima cadeia de i ainda deriva de material que o clone tem.

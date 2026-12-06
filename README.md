@@ -13,6 +13,10 @@ de fio que cifram o cofre e as mensagens. A regra de ouro é superfície mínima
   versionado e parâmetros de KDF persistidos.
 - **Mensagens:** identidades **X25519** trocadas por QR; conversa com **Double Ratchet** (à la
   Signal, sem servidor) — forward secrecy e recuperação pós-comprometimento.
+- **Pós-quântico híbrido:** a conversa mistura um segredo **X-Wing** (X25519 + ML-KEM-768, nativo
+  do CryptoKit) na raiz do ratchet, sozinha, na primeira resposta — contra "colher agora, decifrar
+  depois". Sem servidor de pré-chaves: a chave viaja dentro do canal já cifrado. Limites em
+  [`THREAT-MODEL.md`](THREAT-MODEL.md) §4.
 - **Anti-metadado:** padding com quantização de 256 bytes dentro do AEAD.
 - **Deniabilidade:** suporte a cofre falso com custo de KDF uniforme (sem oráculo de timing).
 
@@ -22,8 +26,17 @@ falhas no [`SECURITY.md`](SECURITY.md).
 ## Verifique você mesmo
 
 ```bash
-swift test                              # 276 testes (vetores RFC, fuzzing, propriedades do ratchet)
+swift test                              # 336 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
 python3 Tools/interop_check.py selftest # interop independente em Python (PyCA + argon2-cffi)
+
+# Ratchet e elevação pós-quântica, por uma implementação que não compartilha código com esta:
+pip install cryptography kyber-py==1.2.0
+python3 Tools/ratchet_pq_check.py selftest
+swift build -c release --package-path Tools/ratchet-cli
+python3 Tools/ratchet_pq_check.py interop Tools/ratchet-cli/.build/release/rcli
+
+# O núcleo novo conversa com o 1.8.0 publicado? (compila os dois e põe para conversar)
+python3 Tools/cross_version_check.py
 ```
 
 - **Vetores de referência (RFC):** `Tests/BlackHoleCoreTests/RFCVectorTests.swift` — X25519
@@ -31,6 +44,12 @@ python3 Tools/interop_check.py selftest # interop independente em Python (PyCA +
 - **Interop independente:** `Tools/interop_check.py` — implementação Python do formato `BLKH01E.1`
   escrita só a partir da documentação; decifra blocos do app e vice-versa.
 - **Fuzzing + propriedades:** `Tests/BlackHoleCoreTests/FuzzTests.swift` e `RatchetPropertyTests.swift`.
+- **Pós-quântico, três âncoras:** os vetores publicados do draft do X-Wing (`XWingTests.swift`,
+  `Tools/xwing-test-vectors.json`); `Tools/ratchet_pq_check.py`, um ratchet completo em Python
+  (ML-KEM em Python puro, X-Wing montado a partir da especificação) que conversa e eleva junto com
+  o binário Swift; e `RatchetFrozenVectorTests.swift`, blocos escritos pelo Python e congelados.
+- **Compatibilidade entre versões:** `Tools/cross_version_check.py` — o núcleo 1.8.0 lê tudo o que
+  o novo envia, e um estado gravado pelo antigo eleva quando aberto pelo novo.
 
 ## Dependências
 

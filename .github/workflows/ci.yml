@@ -1,6 +1,8 @@
 # CI mínimo do núcleo: a suíte inteira (vetores RFC, fuzz, propriedades do ratchet) + varredura
 # de segredos em TODO push/PR. Nasceu de auditoria (v12x-scan 2026-08-13): verificação que não
-# roda sozinha regride. macOS é obrigatório (CryptoKit não existe em Linux).
+# roda sozinha regride. macOS é obrigatório (CryptoKit não existe em Linux) — e macOS 26, porque
+# o X-Wing (pós-quântico) só existe no CryptoKit a partir dele: num runner mais antigo o pacote
+# nem compila, e os testes do caminho PQ seriam pulados em silêncio.
 name: ci
 
 on:
@@ -16,7 +18,7 @@ permissions:
 # checkout. O comentário diz a versão legível; o SHA é o que manda.
 jobs:
   test:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
       - name: swift test

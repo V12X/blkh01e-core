@@ -29,6 +29,11 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
     expor a pública dele no bloco.
   - **conversas (Double Ratchet):** X25519 + HKDF/HMAC-SHA256 + ChaCha20-Poly1305, à la Signal,
     **sem servidor** — bootstrap nas identidades trocadas por QR presencial.
+  - **elevação pós-quântica das conversas (fio v2):** cada lado gera, por conversa, um par
+    **X-Wing** (X25519 + ML-KEM-768, implementação nativa do CryptoKit) e anuncia a pública
+    **dentro** do AEAD das primeiras mensagens. Quem recebe encapsula; o segredo entra na raiz do
+    ratchet junto com o DH (`HKDF(DH ‖ ss)`), e a semente é apagada depois de usada. Híbrido: se
+    o ML-KEM cair, o X25519 ainda segura. Sem etapa nova para o usuário e sem servidor.
   - **Padding anti-metadado** em todos: o tamanho só revela o balde de 256 bytes.
 - **Transporte-agnóstico:** o bloco cifrado viaja por qualquer canal (WhatsApp, AirDrop, relays
   públicos Nostr, rede local). O canal é considerado **hostil por padrão**.
@@ -62,9 +67,24 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
 - **Troca de QR não verificada (MITM presencial).** Se você escaneia o QR de um impostor, cifra
   para o impostor. O app oferece o **número de segurança** para conferir fora de banda — a
   verificação é o que fecha esse buraco, e é responsabilidade do usuário.
-- **Computador quântico vs. X25519.** O acordo de chave dos modos 2/ratchet não é pós-quântico
-  (risco "colher agora, decifrar depois"). O modo 1 (simétrico) já resiste. Roteiro: modo 3 =
-  X-Wing (híbrido PQ), previsto no formato versionado sem quebrar v1.
+- **Computador quântico: o que a elevação cobre e o que não cobre.** O alvo é "colher agora,
+  decifrar depois" sobre as **conversas**. Fronteiras:
+  - **O começo é clássico.** O que o iniciador envia **antes da primeira resposta** do contato
+    viaja só com X25519; quem gravou isso poderá lê-lo num futuro quântico. Da primeira resposta
+    em diante, não. (Se as chaves X-Wing forem trocadas no pareamento, a 1ª mensagem já nasce
+    elevada — o núcleo suporta; depende do app.)
+  - **Autenticação continua clássica.** A chave X-Wing é autenticada pelo canal X25519. Um
+    adversário com computador quântico **no momento da conversa** poderia se passar pelo
+    contato. Não é ataque retroativo; é a mesma escolha do PQXDH (Signal) e do PQ3 (Apple).
+  - **Uma mistura por direção, não uma catraca PQ contínua.** Estado do ratchet roubado **e**
+    computador quântico: o adversário acompanha a conversa, porque a recuperação
+    pós-comprometimento depende só de DH novo. Catraca PQ contínua está no roteiro.
+  - **Par em versão antiga (ou sistema anterior ao iOS 26):** a conversa fica clássica — e o
+    estado (`postQuantumStatus`) diz isso; nada é prometido em silêncio.
+  - **Modo 2** (mensagem avulsa para contato) segue clássico. Roteiro: modo 3 = DH estático +
+    X-Wing. O **modo 1** e o **cofre em repouso** são simétricos e já resistem.
+  - **A elevação é visível** a quem observa o canal (cabeçalho v2, mensagens ~1,2 KB maiores
+    nas primeiras trocas). Revela que os dois clientes são recentes, nada além.
 - **Análise de tráfego além do comprimento.** Padding esconde o tamanho exato, não o horário,
   a frequência nem os metadados do canal escolhido (ex.: WhatsApp sabe que você enviou *algo*).
 - **Zeroização completa de memória.** `Data`/`String` do Swift podem deixar cópias na RAM que não
@@ -94,8 +114,16 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
 
 1. **Fail-closed:** qualquer falha (senha errada, adulteração, formato) → erro uniforme, nunca
    plaintext parcial/errado. Byte-flip em **toda** posição dos blocos falha (suíte de fuzz).
-2. **Formato de fio v1 congelado:** mudanças exigem bump de versão com migração; vetores
-   congelados + vetores RFC + interop Python independente na suíte (276 testes).
+2. **Formatos de fio congelados** (`SecureMessage` v1; ratchet v1 e v2): mudanças exigem bump de
+   versão com migração; vetores congelados + vetores RFC + interop Python independente na suíte
+   (336 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
+   é a única adição feita a um formato já congelado, e só porque todo leitor v1 publicado ignora
+   o que vem depois do tamanho declarado — provado contra o binário 1.8.0
+   (`Tools/cross_version_check.py`).
+2a. **A elevação nunca custa uma mensagem.** Par antigo, atualização no meio da conversa, perda,
+   fora de ordem, freio desligando o PQ: tudo o que é entregue abre (agendas aleatórias na suíte).
+   v2 só é enviado a quem anunciou chave. Rebaixamento (arrancar o texto cifrado do KEM) falha
+   no AEAD e na derivação — rótulo de KDF próprio.
 3. **AAD cobre o header inteiro** (modo, versão, custo de KDF): downgrade e adulteração de
    parâmetros são fechados criptograficamente.
 4. **Custo de KDF uniforme** em todo caminho de abertura do cofre (real/falso/erro) — sem oráculo.
@@ -106,9 +134,13 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
 
 ## 6. Verifique você mesmo
 
-- `swift test` — 276 testes: vetores RFC 7748/8439/5869, KAT Argon2id cruzado com a referência
-  PHC, fuzz determinístico, propriedades do ratchet (FS, healing pós-comprometimento, teto FIFO
-  das chaves puladas, fronteiras e quantização do padding).
+- `swift test` — 336 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
+  Argon2id cruzado com a referência PHC, fuzz determinístico, propriedades do ratchet (FS, healing
+  pós-comprometimento, teto FIFO das chaves puladas, fronteiras e quantização do padding) e da
+  elevação pós-quântica (par clássico, atualização no meio, perda, adulteração, rebaixamento).
+- `python3 Tools/ratchet_pq_check.py` — um ratchet inteiro em Python, com o X-Wing montado a
+  partir da especificação sobre ML-KEM em Python puro: conversa com o binário Swift nos dois
+  papéis e eleva junto. `python3 Tools/cross_version_check.py` — núcleo novo x núcleo 1.8.0.
 - `python3 Tools/interop_check.py selftest` — implementação Python 100% independente (PyCA
   `cryptography` + `argon2-cffi`) decifra blocos gerados pelo app, e o app decifra os dela.
 - Histórico do repositório varrido com gitleaks (config em `.gitleaks.toml`): sem segredos.

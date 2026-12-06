@@ -36,7 +36,8 @@ Pedimos um prazo razoável para a correção antes de qualquer divulgação púb
 **No escopo** (o que mais nos interessa):
 
 - Quebra das garantias criptográficas deste núcleo — cofre, mensagens (modos 1/2 e Double
-  Ratchet), formatos de fio congelados, backup cifrado.
+  Ratchet, inclusive a elevação pós-quântica: rebaixamento para o clássico, mensagem que deixa
+  de abrir entre versões), formatos de fio congelados, backup cifrado.
 - Furos na **deniabilidade do cofre falso** (qualquer coisa que distinga o cofre real do falso —
   em disco, em timing, em comportamento).
 - Violação das invariantes do [`THREAT-MODEL.md`](THREAT-MODEL.md) §5 (fail-closed, AAD sobre o
@@ -62,8 +63,9 @@ nossa avaliação sobre elas são bem-vindos.
 Não confie — verifique ([`THREAT-MODEL.md`](THREAT-MODEL.md) §6):
 
 ```bash
-swift test                               # 276 testes: vetores RFC, fuzzing, propriedades do ratchet
+swift test                               # 336 testes: vetores RFC e do X-Wing, fuzzing, propriedades do ratchet
 python3 Tools/interop_check.py selftest  # interop independente (PyCA cryptography + argon2-cffi)
+python3 Tools/ratchet_pq_check.py selftest   # ratchet + elevação pós-quântica, independente (ver README)
 ```
 
 ## Nossos compromissos

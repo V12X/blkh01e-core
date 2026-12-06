@@ -85,6 +85,16 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
     X-Wing. O **modo 1** e o **cofre em repouso** são simétricos e já resistem.
   - **A elevação é visível** a quem observa o canal (cabeçalho v2, mensagens ~1,2 KB maiores
     nas primeiras trocas). Revela que os dois clientes são recentes, nada além.
+  - **Voltar de versão no meio da elevação quebra a conversa.** Um estado gravado pelo núcleo
+    novo, aberto por um núcleo anterior (downgrade do app; backup novo restaurado numa instalação
+    antiga), perde os campos da elevação: a cadeia elevada em curso deixa de abrir. O mesmo vale
+    para um estado que anunciou chave e passa a rodar num sistema sem X-Wing (anterior ao
+    iOS/macOS 26). Não há recuperação além de reiniciar a sessão dos dois lados. Antes da
+    elevação começar e depois de ela terminar, voltar de versão é inofensivo.
+  - **Chaves trocadas no pareamento são um contrato entre os dois lados.** Quem recebe a pública
+    X-Wing do par no pareamento já eleva a 1ª mensagem; se o par não inicializar com a semente
+    correspondente, não consegue lê-la. O núcleo não tem como detectar isso — é obrigação de quem
+    integra (hoje o app não usa esse caminho).
 - **Análise de tráfego além do comprimento.** Padding esconde o tamanho exato, não o horário,
   a frequência nem os metadados do canal escolhido (ex.: WhatsApp sabe que você enviou *algo*).
 - **Zeroização completa de memória.** `Data`/`String` do Swift podem deixar cópias na RAM que não
@@ -116,14 +126,19 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
    plaintext parcial/errado. Byte-flip em **toda** posição dos blocos falha (suíte de fuzz).
 2. **Formatos de fio congelados** (`SecureMessage` v1; ratchet v1 e v2): mudanças exigem bump de
    versão com migração; vetores congelados + vetores RFC + interop Python independente na suíte
-   (336 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
+   (344 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
    é a única adição feita a um formato já congelado, e só porque todo leitor v1 publicado ignora
-   o que vem depois do tamanho declarado — provado contra o binário 1.8.0
-   (`Tools/cross_version_check.py`).
+   o que vem depois do tamanho declarado — provado contra o ratchet 1.8.0 de verdade: uma cópia
+   congelada dele roda dentro da suíte (`RatchetLegacy180Tests`), e `Tools/cross_version_check.py`
+   repete a prova com os dois binários em processos separados.
 2a. **A elevação nunca custa uma mensagem.** Par antigo, atualização no meio da conversa, perda,
    fora de ordem, freio desligando o PQ: tudo o que é entregue abre (agendas aleatórias na suíte).
    v2 só é enviado a quem anunciou chave. Rebaixamento (arrancar o texto cifrado do KEM) falha
-   no AEAD e na derivação — rótulo de KDF próprio.
+   no AEAD e na derivação — rótulo de KDF próprio. `encrypt` recusa (`tooLarge`, sem gastar a
+   cadeia) o bloco que passaria do teto aceito pelos leitores, em vez de emitir algo que ninguém
+   abre; e o anúncio da chave é omitido quando só sem ele a mensagem cabe. O anúncio vai nas 8
+   primeiras mensagens de cada cadeia, não em todas: par que não responde não custa 1,3 KB por
+   mensagem para sempre.
 3. **AAD cobre o header inteiro** (modo, versão, custo de KDF): downgrade e adulteração de
    parâmetros são fechados criptograficamente.
 4. **Custo de KDF uniforme** em todo caminho de abertura do cofre (real/falso/erro) — sem oráculo.
@@ -134,7 +149,7 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
 
 ## 6. Verifique você mesmo
 
-- `swift test` — 336 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
+- `swift test` — 344 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
   Argon2id cruzado com a referência PHC, fuzz determinístico, propriedades do ratchet (FS, healing
   pós-comprometimento, teto FIFO das chaves puladas, fronteiras e quantização do padding) e da
   elevação pós-quântica (par clássico, atualização no meio, perda, adulteração, rebaixamento).

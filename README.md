@@ -26,7 +26,7 @@ falhas no [`SECURITY.md`](SECURITY.md).
 ## Verifique você mesmo
 
 ```bash
-swift test                              # 336 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
+swift test                              # 344 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
 python3 Tools/interop_check.py selftest # interop independente em Python (PyCA + argon2-cffi)
 
 # Ratchet e elevação pós-quântica, por uma implementação que não compartilha código com esta:
@@ -48,8 +48,11 @@ python3 Tools/cross_version_check.py
   `Tools/xwing-test-vectors.json`); `Tools/ratchet_pq_check.py`, um ratchet completo em Python
   (ML-KEM em Python puro, X-Wing montado a partir da especificação) que conversa e eleva junto com
   o binário Swift; e `RatchetFrozenVectorTests.swift`, blocos escritos pelo Python e congelados.
-- **Compatibilidade entre versões:** `Tools/cross_version_check.py` — o núcleo 1.8.0 lê tudo o que
-  o novo envia, e um estado gravado pelo antigo eleva quando aberto pelo novo.
+- **Compatibilidade entre versões:** o ratchet 1.8.0, copiado sem alteração para dentro da suíte
+  (`Legacy180Ratchet.swift`), conversa com o núcleo novo a cada `swift test`
+  (`RatchetLegacy180Tests.swift`): lê tudo o que o novo envia, nunca recebe v2, e um estado
+  gravado por ele eleva quando aberto pelo novo. `Tools/cross_version_check.py` repete com os
+  dois binários em processos separados.
 
 ## Dependências
 

@@ -112,6 +112,40 @@ final class RatchetLegacy180Tests: XCTestCase {
         }
     }
 
+    /// O leitor 1.9.0 abre blocos maiores do que qualquer remetente publicado emite; o 1.8.0 não.
+    /// É por isso que o ENVIO continua no teto antigo: aumentar o tamanho das mensagens só funciona
+    /// na ordem "primeiro todos leem, depois alguém envia".
+    func testNewReader_opensBlocksAboveTheSendCeiling_realOldReaderDoesNot() throws {
+        let (aSK, aPK) = SecureMessage.generateIdentity()
+        let (bSK, bPK) = SecureMessage.generateIdentity()
+        var i = try DoubleRatchet.initialize(identityPrivateKey: aSK, identityPublicKey: aPK, peerIdentityPublicKey: bPK)
+        var r = try DoubleRatchet.initialize(identityPrivateKey: bSK, identityPublicKey: bPK, peerIdentityPublicKey: aPK)
+        var (rSK, rPK, iPK) = (bSK, bPK, aPK)
+        if i.sendCK == nil { swap(&i, &r); (rSK, rPK, iPK) = (aSK, aPK, bPK) }
+        var legacy = try Legacy180DoubleRatchet.initialize(identityPrivateKey: rSK, identityPublicKey: rPK, peerIdentityPublicKey: iPK)
+
+        let big = Data((0..<(5 * 1024 * 1024)).map { UInt8(truncatingIfNeeded: $0 &* 31) })     // 5 MiB
+        // A API pública recusa (o par pode ser antigo) e não gasta a cadeia…
+        let before = i
+        XCTAssertThrowsError(try DoubleRatchet.encrypt(big, state: &i)) { XCTAssertEqual($0 as? RatchetError, .tooLarge) }
+        XCTAssertEqual(i, before)
+        // …mas um bloco desse tamanho, quando existir, o leitor novo abre e o 1.8.0 não.
+        let block = try DoubleRatchet.encrypt(big, state: &i, maxTokenChars: DoubleRatchet.maxReadTokenChars)
+        XCTAssertGreaterThan(block.utf8.count, DoubleRatchet.maxTokenChars)
+        XCTAssertTrue(DoubleRatchet.isRatchetMessage(block))
+        XCTAssertThrowsError(try Legacy180DoubleRatchet.decrypt(block, state: &legacy)) {
+            XCTAssertEqual($0 as? Legacy180RatchetError, .malformed)
+        }
+        XCTAssertEqual(try DoubleRatchet.decrypt(block, state: &r), big)
+
+        // O teto de leitura continua existindo (anti-DoS): acima de 8 MiB nem é reconhecido.
+        let huge = "BLKH01E.1." + String(repeating: "A", count: DoubleRatchet.maxReadTokenChars)
+        XCTAssertFalse(DoubleRatchet.isRatchetMessage(huge))
+        XCTAssertThrowsError(try DoubleRatchet.decrypt(huge, state: &r)) { XCTAssertEqual($0 as? RatchetError, .malformed) }
+        // E as mensagens avulsas (modos 1 e 2) seguem no teto de sempre.
+        XCTAssertNil(SecureMessage.extractToken(from: "BLKH01E.1." + String(repeating: "A", count: 1_048_576)))
+    }
+
     private struct RNG {
         var s: UInt64
         mutating func next() -> UInt64 {

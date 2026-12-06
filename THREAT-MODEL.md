@@ -126,7 +126,7 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
    plaintext parcial/errado. Byte-flip em **toda** posição dos blocos falha (suíte de fuzz).
 2. **Formatos de fio congelados** (`SecureMessage` v1; ratchet v1 e v2): mudanças exigem bump de
    versão com migração; vetores congelados + vetores RFC + interop Python independente na suíte
-   (344 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
+   (345 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
    é a única adição feita a um formato já congelado, e só porque todo leitor v1 publicado ignora
    o que vem depois do tamanho declarado — provado contra o ratchet 1.8.0 de verdade: uma cópia
    congelada dele roda dentro da suíte (`RatchetLegacy180Tests`), e `Tools/cross_version_check.py`
@@ -143,13 +143,15 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
    parâmetros são fechados criptograficamente.
 4. **Custo de KDF uniforme** em todo caminho de abertura do cofre (real/falso/erro) — sem oráculo.
 5. **Anti-DoS:** custo de Argon2id lido de header hostil é TETADO no padrão; tamanhos e gaps têm
-   limites duros.
+   limites duros. No ratchet, quem ENVIA não passa de 1.048.576 caracteres de bloco armado (o que
+   todo leitor publicado abre); quem LÊ aceita até 8 MiB desde a 1.9.0 — o leitor aprende antes de
+   alguém enviar, que é a única ordem em que aumentar o tamanho não perde mensagem.
 6. **Zero telemetria.** O núcleo não faz rede. O app só toca a rede nos transportes que o usuário
    escolhe (relays, rede local) e no iCloud do próprio usuário.
 
 ## 6. Verifique você mesmo
 
-- `swift test` — 344 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
+- `swift test` — 345 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
   Argon2id cruzado com a referência PHC, fuzz determinístico, propriedades do ratchet (FS, healing
   pós-comprometimento, teto FIFO das chaves puladas, fronteiras e quantização do padding) e da
   elevação pós-quântica (par clássico, atualização no meio, perda, adulteração, rebaixamento).

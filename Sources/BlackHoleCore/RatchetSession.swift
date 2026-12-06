@@ -528,7 +528,7 @@ public enum DoubleRatchet {
 
     // MARK: - Área de extensão (TLV dentro do AEAD)
 
-    private static func extRecord(type: UInt8, value: Data) -> Data {
+    static func extRecord(type: UInt8, value: Data) -> Data {      // interno (não privado): a suíte exercita o parser direto
         var r = Data([extMarker, type, UInt8(value.count >> 8), UInt8(value.count & 0xff)])
         r.append(value)
         return r
@@ -536,7 +536,7 @@ public enum DoubleRatchet {
 
     /// Lê os registros em sequência e para no primeiro byte que não abre registro (os zeros do
     /// padding) ou no primeiro registro truncado. Nunca lança: extensão ruim é extensão ausente.
-    private static func extRecords(_ ext: Data) -> [(type: UInt8, value: Data)] {
+    static func extRecords(_ ext: Data) -> [(type: UInt8, value: Data)] {
         let b = [UInt8](ext)
         var out: [(type: UInt8, value: Data)] = []
         var i = 0

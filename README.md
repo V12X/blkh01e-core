@@ -26,7 +26,7 @@ falhas no [`SECURITY.md`](SECURITY.md).
 ## Verifique você mesmo
 
 ```bash
-swift test                              # 345 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
+swift test                              # 351 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
 python3 Tools/interop_check.py selftest # interop independente em Python (PyCA + argon2-cffi)
 
 # Ratchet e elevação pós-quântica, por uma implementação que não compartilha código com esta:
@@ -48,6 +48,12 @@ python3 Tools/cross_version_check.py
   `Tools/xwing-test-vectors.json`); `Tools/ratchet_pq_check.py`, um ratchet completo em Python
   (ML-KEM em Python puro, X-Wing montado a partir da especificação) que conversa e eleva junto com
   o binário Swift; e `RatchetFrozenVectorTests.swift`, blocos escritos pelo Python e congelados.
+- **Busca exaustiva com oráculo:** `RatchetExhaustiveTests.swift` percorre TODAS as agendas curtas
+  (enviar, entregar em qualquer ordem, perder, entregar em dobro) com o ratchet 1.8.0 vivendo a
+  mesma agenda em paralelo: o que o 1.8.0 entrega o novo entrega, o que ele recusa o novo recusa
+  sem mexer no estado, e toda conversa fecha elevada. `BLKH01E_DEEP=1 swift test --filter
+  RatchetExhaustiveTests` vai dois níveis além. `RatchetPQFuzzTests.swift` troca cada byte dos
+  blocos novos (v1 com anúncio, v2) e ataca o parser da área de extensão.
 - **Compatibilidade entre versões:** o ratchet 1.8.0, copiado sem alteração para dentro da suíte
   (`Legacy180Ratchet.swift`), conversa com o núcleo novo a cada `swift test`
   (`RatchetLegacy180Tests.swift`): lê tudo o que o novo envia, nunca recebe v2, e um estado

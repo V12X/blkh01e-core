@@ -63,7 +63,7 @@ nossa avaliação sobre elas são bem-vindos.
 Não confie — verifique ([`THREAT-MODEL.md`](THREAT-MODEL.md) §6):
 
 ```bash
-swift test                               # 345 testes: vetores RFC e do X-Wing, fuzzing, propriedades do ratchet
+swift test                               # 351 testes: vetores RFC e do X-Wing, fuzzing, propriedades do ratchet
 python3 Tools/interop_check.py selftest  # interop independente (PyCA cryptography + argon2-cffi)
 python3 Tools/ratchet_pq_check.py selftest   # ratchet + elevação pós-quântica, independente (ver README)
 ```

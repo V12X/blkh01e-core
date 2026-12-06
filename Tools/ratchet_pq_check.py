@@ -180,6 +180,7 @@ class Ratchet:
         self.ct = None                       # texto cifrado do KEM da cadeia de envio atual
         self.sent = self.recv = False        # elevamos / o par elevou
         self.paired = pq and pq_seed is not None and peer_pq_pk is not None
+        self.bad_advert = False              # teste: anunciar 1216 bytes que NÃO são uma chave válida
         self.skipped = {}
         self.ns = self.nr = self.pn = 0
         self.ckr = None
@@ -204,7 +205,7 @@ class Ratchet:
         if self.pq and not self.recv and not self.paired:
             if self.seed is None:
                 self.seed = os.urandom(32)
-            pk = xwing_public_key(self.seed)
+            pk = b"\xff" * XWING_PK if self.bad_advert else xwing_public_key(self.seed)
             ext = bytes([EXT_MARK, EXT_PQ_KEY]) + struct.pack(">H", len(pk)) + pk
         ver = 1 if self.ct is None else 2
         header = MAGIC + bytes([ver]) + x_pub(self.dhs) + struct.pack(">II", self.pn, self.ns) + (self.ct or b"")
@@ -382,7 +383,32 @@ def interop(rcli):
                 assert versions[-1] == "1", "e voltar ao v1 depois"
                 py = i if python_initiates else r
                 assert py.sent and py.recv and py.seed is None
+    hostile_advert(rcli)
     print(f"  Python↔Swift: {total} mensagens, 8 sementes x 2 papéis, com elevação nos dois sentidos")
+
+
+def hostile_advert(rcli):
+    """O par anuncia 1216 bytes que não são chave X-Wing. O Swift não pode travar nem perder
+    mensagem: segue clássico na direção dele, e eleva quando a chave certa chegar."""
+    with tempfile.TemporaryDirectory() as d:
+        while True:
+            (ask, apk), (bsk, bpk) = gen_identity(), gen_identity()
+            if apk > bpk:
+                break
+        py, sw = Ratchet(ask, apk, bpk), Swift(rcli, f"{d}/r.json", bsk, bpk, apk)
+        py.bad_advert = True
+        assert sw.decrypt(py.encrypt(b"lixo no anuncio")) == b"lixo no anuncio"
+        reply = sw.encrypt(b"sigo classico")
+        assert reply.startswith("BLKH01E.1."), "com chave inválida o Swift não pode ter elevado"
+        assert py.decrypt(reply) == b"sigo classico"
+        py.bad_advert = False                                # agora a chave certa
+        assert sw.decrypt(py.encrypt(b"chave certa")) == b"chave certa"
+        versions = []
+        for k in range(3):
+            b = sw.encrypt(f"s{k}".encode()); versions.append(b.split(".")[1]); assert py.decrypt(b) == f"s{k}".encode()
+            b = py.encrypt(f"p{k}".encode()); versions.append(b.split(".")[1]); assert sw.decrypt(b) == f"p{k}".encode()
+        assert "2" in versions and py.recv, "com a chave certa a conversa eleva"
+    print("  anúncio com chave inválida: nenhuma mensagem perdida; eleva quando a chave certa chega")
 
 
 def vectors():

@@ -162,7 +162,7 @@ public enum DoubleRatchet {
                 (st.rootKey, st.sendCK) = kdfRK(rk: sk, dhOut: dhOut)
             }
             if !postQuantum { st.pqOff = true }
-            if pqOn { st.pqSeed = pqSeed }
+            st.pqSeed = pqSeed       // guardada MESMO com o PQ desligado: o par pode elevar para ela
             if paired { st.pqDormant = true }
             return st
         } else {
@@ -171,7 +171,8 @@ public enum DoubleRatchet {
                                   dhRemote: nil, sendCK: nil, recvCK: nil,
                                   sendN: 0, recvN: 0, prevN: 0, skipped: [])
             if !postQuantum { st.pqOff = true }
-            if pqOn { st.pqSeed = pqSeed; st.pqPeerPub = peerPQPublicKey }
+            st.pqSeed = pqSeed       // idem: quem entregou uma pública tem de conseguir decapsular
+            if pqOn { st.pqPeerPub = peerPQPublicKey }
             if paired { st.pqDormant = true }
             return st
         }

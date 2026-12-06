@@ -73,6 +73,9 @@ public struct SkippedKey: Codable, Equatable {
 ///   plaintext cifrado = PAD([u32 tamanhoReal] || claro || zeros) múltiplo de 256 (anti-metadado)
 /// O magic `BHR1` distingue do `SecureMessage` (`BH01`); o roteamento usa `isRatchetMessage`.
 /// Qualquer mudança neste layout exige `version` novo.
+/// TAMANHO: quem envia não passa de 1.048.576 caracteres de bloco armado (≈ 786 KB de conteúdo),
+/// o teto de leitura até a 1.8.0. A partir da 1.9.0 o LEITOR aceita até 8 MiB; o envio continua
+/// no teto antigo.
 /// ======================================================================
 ///
 /// ============ EXTENSÃO v1 (compatível) — ÁREA DE EXTENSÃO NO PADDING ============
@@ -106,10 +109,17 @@ public enum DoubleRatchet {
     private static let sealedMin = 12 + 16                  // nonce(12) || ct || tag(16)
     private static let padBlock = 256
     private static let maxSkip = 100                        // teto de mensagens fora de ordem (escopo A)
-    private static let maxArmoredBytes = 2_000_000
-    /// Teto do bloco armado que `SecureMessage.extractToken` aceita — em TODAS as versões publicadas.
-    /// Bloco maior que isto não abre em lugar nenhum; `encrypt` recusa antes de gastar a cadeia.
-    private static let maxTokenChars = 1_048_576
+    /// Teto do bloco armado que o leitor aceitava até a 1.8.0 — logo, o maior bloco que abre em
+    /// QUALQUER versão publicada. É o teto de quem ENVIA: `encrypt` recusa acima disto, antes de
+    /// gastar a cadeia, porque do outro lado pode estar um leitor antigo.
+    static let maxTokenChars = 1_048_576
+    /// Tetos de quem LÊ, a partir da 1.9.0: 8 MiB de bloco armado (≈ 6,2 MB de conteúdo). O leitor
+    /// passa a aceitar mais do que qualquer remetente publicado emite, DE PROPÓSITO: é a única ordem
+    /// em que dá para aumentar o tamanho das mensagens sem perder nenhuma — primeiro todo mundo
+    /// aprende a ler, só depois alguém passa a enviar (e só para quem já provou estar na 1.9.0+,
+    /// coisa que a elevação pós-quântica demonstra). Continua sendo um teto anti-DoS.
+    static let maxReadTokenChars = 8 * 1024 * 1024
+    private static let maxReadArmoredBytes = 9_000_000
     /// Quantas mensagens de cada cadeia de envio levam o anúncio da chave (as primeiras). Limita o
     /// custo para um par que não responde (offline, ou que só lê num grupo): 8 × 1,3 KB por cadeia
     /// em vez de 1,3 KB por mensagem para sempre.
@@ -213,6 +223,13 @@ public enum DoubleRatchet {
     /// `BLKH01E.…`. Lança `.notReady` se você é o responder e ainda não recebeu a 1ª mensagem, e
     /// `.tooLarge` (SEM gastar a cadeia) se o bloco passaria do teto que os leitores aceitam.
     public static func encrypt(_ plaintext: Data, state: inout RatchetState) throws -> String {
+        try encrypt(plaintext, state: &state, maxTokenChars: maxTokenChars)
+    }
+
+    /// `encrypt` com o teto do bloco escolhido por quem chama. Interno: a API pública envia sempre
+    /// dentro do teto que todo leitor aceita. É por aqui que a suíte prova que o leitor novo abre
+    /// blocos maiores — e por onde um dia o envio maior entra, para pares já atualizados.
+    static func encrypt(_ plaintext: Data, state: inout RatchetState, maxTokenChars: Int) throws -> String {
         var st = state
         guard let cks = st.sendCK else { throw RatchetError.notReady }
         let (mk, nextCK) = kdfCK(cks)
@@ -478,8 +495,8 @@ public enum DoubleRatchet {
     }
 
     private static func extractPayload(_ text: String) -> (label: String, payload: Data)? {
-        guard text.utf8.count <= maxArmoredBytes,
-              let token = SecureMessage.extractToken(from: text) else { return nil }
+        guard let token = SecureMessage.extractToken(from: text, maxArmoredBytes: maxReadArmoredBytes,
+                                                     maxTokenBytes: maxReadTokenChars) else { return nil }
         let parts = token.split(separator: ".")
         guard parts.count == 3, let payload = base64urlDecode(String(parts[2])) else { return nil }
         return (String(parts[1]), payload)

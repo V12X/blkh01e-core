@@ -166,6 +166,13 @@ public enum SecureMessage {
     public static func isMessage(_ text: String) -> Bool { extractToken(from: text) != nil }
 
     public static func extractToken(from text: String) -> String? {
+        extractToken(from: text, maxArmoredBytes: maxArmoredBytes, maxTokenBytes: maxTokenBytes)
+    }
+
+    /// A mesma extração com tetos escolhidos por quem chama. Existe para o LEITOR do ratchet, que a
+    /// partir da 1.9.0 aceita blocos maiores que os deste formato (ver `DoubleRatchet`); os tetos
+    /// das mensagens avulsas (modos 1 e 2) não mudam.
+    static func extractToken(from text: String, maxArmoredBytes: Int, maxTokenBytes: Int) -> String? {
         guard text.utf8.count <= maxArmoredBytes else { return nil }
         let pattern = "BLKH01E\\.[0-9]+\\.[A-Za-z0-9_-]+"
         guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }

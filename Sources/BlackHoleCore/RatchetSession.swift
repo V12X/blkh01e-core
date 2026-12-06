@@ -23,6 +23,29 @@ public struct RatchetState: Codable, Equatable {
     var recvN: UInt32           // Nr — nº de mensagens já recebidas na cadeia atual
     var prevN: UInt32           // PN — nº de mensagens da cadeia de envio ANTERIOR
     var skipped: [SkippedKey]   // chaves de mensagens puladas (fora de ordem), com teto
+
+    // ---- Pós-quântico (v2). Tudo OPCIONAL: estado gravado por versões anteriores decodifica igual,
+    // e uma conversa que nunca eleva continua serializando exatamente os campos de sempre. ----
+    var pqOff: Bool? = nil        // PQ desligado nesta sessão (clássico puro)
+    var pqSeed: Data? = nil       // NOSSA semente X-Wing desta conversa; apagada ao decapsular (FS pós-quântico)
+    var pqPeerPub: Data? = nil    // pública X-Wing anunciada pelo par; apagada quando encapsulamos
+    var pqCt: Data? = nil         // texto cifrado do KEM que viaja no cabeçalho v2 da cadeia de envio ATUAL
+    var pqSent: Bool? = nil       // já encapsulamos para o par (nossa direção está feita)
+    var pqRecv: Bool? = nil       // já decapsulamos o do par (a direção dele está feita)
+    var pqRecvChain: Bool? = nil  // a cadeia de recepção atual deriva de raiz com segredo do KEM
+    var pqAdvFrom: UInt32? = nil  // índice a partir do qual anunciamos nossa chave na cadeia de envio atual
+    var pqDormant: Bool? = nil    // o par respondeu a um anúncio completo sem elevar: paramos de anunciar
+}
+
+/// Onde a conversa está em relação a "colher agora, decifrar depois".
+public enum PostQuantumStatus: Equatable, Sendable {
+    /// Só X25519. Quem gravou o tráfego poderá lê-lo num futuro quântico.
+    case classical
+    /// O que VOCÊ envia já deriva de um segredo do KEM; o que chega ainda vem de uma cadeia aberta
+    /// antes da elevação (vale até a próxima resposta do par).
+    case outbound
+    /// As duas direções derivam de raiz com segredo do KEM.
+    case established
 }
 
 /// Chave de mensagem guardada para uma mensagem que ainda não chegou (fora de ordem). Identificada
@@ -48,10 +71,35 @@ public struct SkippedKey: Codable, Equatable {
 /// O magic `BHR1` distingue do `SecureMessage` (`BH01`); o roteamento usa `isRatchetMessage`.
 /// Qualquer mudança neste layout exige `version` novo.
 /// ======================================================================
+///
+/// ============ EXTENSÃO v1 (compatível) — ÁREA DE EXTENSÃO NO PADDING ============
+/// Depois do `claro`, antes dos zeros, o remetente PODE pôr registros TLV:
+///   registro = 0xB1 | tipo(1) | tamanho(u16 BE) | valor
+///   tipo 0x01 = pública X-Wing desta conversa (1216 bytes)
+/// Fica DENTRO do AEAD (cifrada e autenticada pelo canal que já existe; nada novo em claro).
+/// Todo decodificador v1 publicado lê só `tamanhoReal` bytes e ignora o resto, então um cliente
+/// antigo decifra a mensagem normalmente e nem vê o registro. Tipo desconhecido é pulado.
+///
+/// ==================== FORMATO DE FIO v2 — PÓS-QUÂNTICO ====================
+/// `BLKH01E.2.<base64url(payload)>`
+///   header  = magic "BHR1"(4) | version=2(1) | dhPub(32) | PN(u32 BE) | N(u32 BE) | ct(1120)  [1165 bytes]
+///   AAD     = o header inteiro (o texto cifrado do KEM entra na autenticação de cada mensagem)
+/// Usado em TODAS as mensagens de uma cadeia de envio "de elevação": a cadeia cujo passo de raiz
+/// misturou um segredo X-Wing encapsulado para a chave anunciada pelo par.
+///   passo de raiz clássico : (RK', CK) = HKDF(salt=RK, ikm=DH,        info="BLKH01E/ratchet-rk-v1")
+///   passo de raiz elevado  : (RK', CK) = HKDF(salt=RK, ikm=DH ‖ ss,   info="BLKH01E/ratchet-rk-pq-v1")
+/// O `ct` repete em cada mensagem da cadeia porque qualquer uma pode chegar primeiro. v2 só é
+/// enviado a quem anunciou chave (logo, a quem sabe ler v2). Uma elevação por direção; depois da
+/// primeira, toda cadeia seguinte — nas duas direções — herda o segredo pela raiz.
+/// ===========================================================================
 public enum DoubleRatchet {
     private static let magic = Data("BHR1".utf8)
     private static let version1: UInt8 = 1
+    private static let version2: UInt8 = 2                  // cabeçalho com texto cifrado do KEM
     private static let headerLen = 4 + 1 + 32 + 4 + 4       // 45
+    private static let headerLenV2 = headerLen + XWing.ciphertextLength   // 1165
+    private static let extMarker: UInt8 = 0xB1              // abre um registro da área de extensão
+    private static let extPQKey: UInt8 = 0x01               // tipo: pública X-Wing da conversa
     private static let sealedMin = 12 + 16                  // nonce(12) || ct || tag(16)
     private static let padBlock = 256
     private static let maxSkip = 100                        // teto de mensagens fora de ordem (escopo A)
@@ -60,6 +108,7 @@ public enum DoubleRatchet {
     // Separadores de domínio do HKDF (nunca reusar entre propósitos).
     private static let skSalt = Data("BLKH01E/ratchet-sk-v1".utf8)
     private static let rkInfo = Data("BLKH01E/ratchet-rk-v1".utf8)
+    private static let rkInfoPQ = Data("BLKH01E/ratchet-rk-pq-v1".utf8)   // passo de raiz com segredo do KEM
 
     // MARK: - Bootstrap (a partir das chaves de identidade do QR)
 
@@ -67,11 +116,27 @@ public enum DoubleRatchet {
     /// Papel determinístico: a pública lexicograficamente MAIOR é a INICIADORA (pode enviar primeiro);
     /// a menor é a RESPONDEDORA (precisa receber a 1ª mensagem antes de enviar). Assim os dois lados
     /// derivam a mesma raiz sem mensagem extra de handshake.
+    ///
+    /// PÓS-QUÂNTICO: por padrão (`postQuantum: true`) a conversa nasce clássica e ELEVA sozinha nas
+    /// primeiras trocas, sem etapa nova para o usuário (ver `postQuantumStatus`). `false` mantém a
+    /// sessão clássica pura.
+    ///
+    /// Pareamento presencial (opcional): se os dois lados já trocaram as públicas X-Wing por um canal
+    /// próprio, passe `pqSeed` (a SUA semente, a que gerou a pública entregue ao par) e
+    /// `peerPQPublicKey` (a dele). Aí a 1ª mensagem do iniciador já nasce elevada. ATENÇÃO: quem
+    /// entregou uma pública TEM de inicializar com a semente correspondente, senão não consegue ler
+    /// a 1ª mensagem.
     public static func initialize(identityPrivateKey: Data, identityPublicKey: Data,
-                                  peerIdentityPublicKey: Data) throws -> RatchetState {
+                                  peerIdentityPublicKey: Data, postQuantum: Bool = true,
+                                  pqSeed: Data? = nil, peerPQPublicKey: Data? = nil) throws -> RatchetState {
         guard identityPrivateKey.count == 32, identityPublicKey.count == 32,
               peerIdentityPublicKey.count == 32 else { throw RatchetError.malformed }
         guard identityPublicKey != peerIdentityPublicKey else { throw RatchetError.malformed }
+        if let s = pqSeed, s.count != XWing.seedLength { throw RatchetError.malformed }
+        if let k = peerPQPublicKey, k.count != XWing.publicKeyLength { throw RatchetError.malformed }
+        let pqOn = postQuantum && XWing.isAvailable
+        // Troca no pareamento nos dois sentidos: ninguém precisa anunciar chave dentro da conversa.
+        let paired = pqOn && pqSeed != nil && peerPQPublicKey != nil
 
         let sharedDH = try dh(identityPrivateKey, peerIdentityPublicKey)
         let pairInfo = lexLess(identityPublicKey, peerIdentityPublicKey)
@@ -83,17 +148,53 @@ public enum DoubleRatchet {
         if isInitiator {
             // "Alice": gera DHs fresco, DHr = identidade do par, (RK, CKs) = KDF_RK(SK, DH(DHs, DHr)).
             let (priv, pub) = generateDH()
-            let (rk, cks) = kdfRK(rk: sk, dhOut: try dh(priv, peerIdentityPublicKey))
-            return RatchetState(rootKey: rk, dhSelfPriv: priv, dhSelfPub: pub,
-                                dhRemote: peerIdentityPublicKey, sendCK: cks, recvCK: nil,
-                                sendN: 0, recvN: 0, prevN: 0, skipped: [])
+            let dhOut = try dh(priv, peerIdentityPublicKey)
+            var st = RatchetState(rootKey: sk, dhSelfPriv: priv, dhSelfPub: pub,
+                                  dhRemote: peerIdentityPublicKey, sendCK: nil, recvCK: nil,
+                                  sendN: 0, recvN: 0, prevN: 0, skipped: [])
+            if pqOn, let peerPQ = peerPQPublicKey {
+                // Chave do par já conhecida (pareamento): a PRIMEIRA cadeia já é de elevação.
+                let enc = try encapsulate(to: peerPQ)
+                (st.rootKey, st.sendCK) = kdfRKPQ(rk: sk, dhOut: dhOut, ss: enc.sharedSecret)
+                st.pqCt = enc.ciphertext
+                st.pqSent = true
+            } else {
+                (st.rootKey, st.sendCK) = kdfRK(rk: sk, dhOut: dhOut)
+            }
+            if !postQuantum { st.pqOff = true }
+            if pqOn { st.pqSeed = pqSeed }
+            if paired { st.pqDormant = true }
+            return st
         } else {
             // "Bob": DHs = a própria identidade, RK = SK, sem cadeias ainda (surgem no 1º recv).
-            return RatchetState(rootKey: sk, dhSelfPriv: identityPrivateKey, dhSelfPub: identityPublicKey,
-                                dhRemote: nil, sendCK: nil, recvCK: nil,
-                                sendN: 0, recvN: 0, prevN: 0, skipped: [])
+            var st = RatchetState(rootKey: sk, dhSelfPriv: identityPrivateKey, dhSelfPub: identityPublicKey,
+                                  dhRemote: nil, sendCK: nil, recvCK: nil,
+                                  sendN: 0, recvN: 0, prevN: 0, skipped: [])
+            if !postQuantum { st.pqOff = true }
+            if pqOn { st.pqSeed = pqSeed; st.pqPeerPub = peerPQPublicKey }
+            if paired { st.pqDormant = true }
+            return st
         }
     }
+
+    // MARK: - Pós-quântico: estado e controle
+
+    /// Em que pé a conversa está contra "colher agora, decifrar depois". É o que a interface mostra.
+    public static func postQuantumStatus(_ state: RatchetState) -> PostQuantumStatus {
+        guard state.pqSent == true || state.pqRecv == true else { return .classical }
+        return state.pqRecvChain == true ? .established : .outbound
+    }
+
+    /// Liga/desliga o caminho pós-quântico desta sessão. Desligar NÃO desfaz uma elevação já feita
+    /// (o segredo já está na raiz, e a cadeia de elevação em curso segue em v2): só impede anunciar
+    /// chave e iniciar elevação nova. Religar volta a anunciar.
+    public static func setPostQuantum(_ enabled: Bool, state: inout RatchetState) {
+        state.pqOff = enabled ? nil : true
+        state.pqAdvFrom = nil            // o anúncio desta cadeia deixou de ser contínuo
+        if enabled { state.pqDormant = nil }
+    }
+
+    private static func pqEnabled(_ st: RatchetState) -> Bool { st.pqOff != true && XWing.isAvailable }
 
     // MARK: - Encriptar
 
@@ -103,12 +204,25 @@ public enum DoubleRatchet {
         var st = state
         guard let cks = st.sendCK else { throw RatchetError.notReady }
         let (mk, nextCK) = kdfCK(cks)
-        let header = makeHeader(dhPub: st.dhSelfPub, pn: st.prevN, n: st.sendN)
-        let sealed = try AEAD.seal(pad(plaintext), key: SymmetricKey(data: mk), aad: header)
+
+        // Anúncio: enquanto o par não tiver elevado na direção dele, nossa pública X-Wing vai na
+        // área de extensão (dentro do AEAD). A semente nasce aqui, sob demanda, e é desta conversa.
+        var ext = Data()
+        if pqEnabled(st), st.pqRecv != true, st.pqDormant != true {
+            if st.pqSeed == nil { st.pqSeed = try? XWing.generateSeed() }
+            if let seed = st.pqSeed, let pk = try? XWing.publicKey(seed: seed) {
+                ext = extRecord(type: extPQKey, value: pk)
+                if st.pqAdvFrom == nil { st.pqAdvFrom = st.sendN }
+            }
+        }
+
+        // Cadeia de elevação → cabeçalho v2 com o texto cifrado do KEM; senão, v1 como sempre.
+        let header = makeHeader(dhPub: st.dhSelfPub, pn: st.prevN, n: st.sendN, ct: st.pqCt)
+        let sealed = try AEAD.seal(pad(plaintext, ext: ext), key: SymmetricKey(data: mk), aad: header)
         st.sendCK = nextCK
         st.sendN += 1
         state = st
-        return "BLKH01E.\(version1).\(base64urlEncode(header + sealed))"
+        return "BLKH01E.\(st.pqCt == nil ? version1 : version2).\(base64urlEncode(header + sealed))"
     }
 
     // MARK: - Decifrar
@@ -122,29 +236,37 @@ public enum DoubleRatchet {
 
         // 1) Já veio uma chave pulada para esta (cadeia, índice)? (mensagem fora de ordem que chegou depois)
         if let idx = st.skipped.firstIndex(where: { $0.dhPub == msg.dhPub && $0.n == msg.n }) {
-            guard let pt = open(msg.sealed, mk: st.skipped[idx].mk, aad: msg.header) else {
+            guard let opened = open(msg.sealed, mk: st.skipped[idx].mk, aad: msg.header) else {
                 throw RatchetError.undecryptable
             }
             st.skipped.remove(at: idx)
+            absorb(opened.ext, into: &st)
             state = st
-            return pt
+            return opened.plaintext
         }
 
-        // 2) Pública de ratchet nova → pula o resto da cadeia atual e faz o passo DH.
+        // 2) Pública de ratchet nova → pula o resto da cadeia atual e faz a metade de RECEPÇÃO do
+        //    passo DH. A metade de envio fica para DEPOIS de abrir a mensagem (ver 5).
+        var newChain = false
         if st.dhRemote == nil || msg.dhPub != st.dhRemote! {
             try skipMessageKeys(&st, until: msg.pn)
-            try dhRatchet(&st, newRemote: msg.dhPub)
+            try recvStep(&st, newRemote: msg.dhPub, ct: msg.ct)
+            newChain = true
         }
         // 3) Pula até o índice desta mensagem na cadeia (guardando as chaves puladas).
         try skipMessageKeys(&st, until: msg.n)
         // 4) Deriva a chave desta mensagem e abre. Comita só no sucesso.
         guard let ckr = st.recvCK else { throw RatchetError.undecryptable }
         let (mk, nextCK) = kdfCK(ckr)
-        guard let pt = open(msg.sealed, mk: mk, aad: msg.header) else { throw RatchetError.undecryptable }
+        guard let opened = open(msg.sealed, mk: mk, aad: msg.header) else { throw RatchetError.undecryptable }
         st.recvCK = nextCK
         st.recvN += 1
+        // 5) A mensagem é autêntica: só agora lemos a chave que o par anunciou nela e fazemos a
+        //    metade de ENVIO do passo DH — assim quem responde já eleva na PRIMEIRA resposta.
+        absorb(opened.ext, into: &st)
+        if newChain { try sendStep(&st) }
         state = st
-        return pt
+        return opened.plaintext
     }
 
     /// É um bloco de ratchet (magic `BHR1`)? Usado pelo app para rotear entre ratchet / SecureMessage.
@@ -175,23 +297,67 @@ public enum DoubleRatchet {
         if st.skipped.count > maxSkip { st.skipped.removeFirst(st.skipped.count - maxSkip) }  // FIFO
     }
 
-    /// Passo DH-ratchet: gira a raiz com a pública nova do outro, deriva a cadeia de recepção nova,
-    /// gera nosso par de ratchet novo e deriva a cadeia de envio nova. É o que dá recuperação pós-
-    /// comprometimento.
-    private static func dhRatchet(_ st: inout RatchetState, newRemote: Data) throws {
+    /// Passo DH-ratchet, metade de RECEPÇÃO: gira a raiz com a pública nova do outro e deriva a
+    /// cadeia de recepção nova. Se a mensagem trouxe texto cifrado do KEM (cabeçalho v2), o segredo
+    /// decapsulado entra na raiz junto com o DH — é aqui que a direção do par vira pós-quântica.
+    private static func recvStep(_ st: inout RatchetState, newRemote: Data, ct: Data?) throws {
+        // O par abriu cadeia nova em resposta à nossa. Se anunciamos a chave nela DESDE a 1ª
+        // mensagem e mesmo assim ele não elevou, ele não sabe (ou não quer) elevar: paramos de
+        // carregar 1,2 KB por mensagem. Um anúncio dele reativa (ver `absorb`).
+        if pqEnabled(st), st.pqRecv != true, ct == nil, st.pqAdvFrom == 0 { st.pqDormant = true }
+
         st.prevN = st.sendN
         st.sendN = 0
         st.recvN = 0
         st.dhRemote = newRemote
-        let (rk1, ckr) = kdfRK(rk: st.rootKey, dhOut: try dh(st.dhSelfPriv, newRemote))
-        st.rootKey = rk1
-        st.recvCK = ckr
+        let dhOut = try dh(st.dhSelfPriv, newRemote)
+        if let ct {
+            guard st.pqRecv != true, let seed = st.pqSeed,
+                  let ss = try? XWing.decapsulate(ct, seed: seed) else { throw RatchetError.undecryptable }
+            (st.rootKey, st.recvCK) = kdfRKPQ(rk: st.rootKey, dhOut: dhOut, ss: ss)
+            st.pqRecv = true
+            st.pqSeed = nil              // usada uma vez e apagada: forward secrecy também contra quântico
+        } else {
+            (st.rootKey, st.recvCK) = kdfRK(rk: st.rootKey, dhOut: dhOut)
+        }
+        st.pqRecvChain = (st.pqSent == true || st.pqRecv == true) ? true : nil
+    }
+
+    /// Passo DH-ratchet, metade de ENVIO: gera nosso par de ratchet novo e deriva a cadeia de envio
+    /// nova. Se já conhecemos a chave X-Wing do par e ainda não elevamos, encapsulamos para ela e o
+    /// segredo entra na raiz; o texto cifrado viaja no cabeçalho v2 de toda mensagem desta cadeia.
+    /// É o que dá recuperação pós-comprometimento.
+    private static func sendStep(_ st: inout RatchetState) throws {
+        guard let remote = st.dhRemote else { throw RatchetError.malformed }
         let (priv, pub) = generateDH()
         st.dhSelfPriv = priv
         st.dhSelfPub = pub
-        let (rk2, cks) = kdfRK(rk: st.rootKey, dhOut: try dh(priv, newRemote))
-        st.rootKey = rk2
-        st.sendCK = cks
+        let dhOut = try dh(priv, remote)
+        st.pqCt = nil                    // a cadeia de elevação anterior (se era) já foi recebida
+        st.pqAdvFrom = nil
+        if pqEnabled(st), st.pqSent != true, let peerPQ = st.pqPeerPub {
+            st.pqPeerPub = nil           // serve uma vez; se a chave for inválida, o par anuncia de novo
+            if let enc = try? encapsulate(to: peerPQ) {
+                (st.rootKey, st.sendCK) = kdfRKPQ(rk: st.rootKey, dhOut: dhOut, ss: enc.sharedSecret)
+                st.pqCt = enc.ciphertext
+                st.pqSent = true
+                return
+            }
+        }
+        (st.rootKey, st.sendCK) = kdfRK(rk: st.rootKey, dhOut: dhOut)
+    }
+
+    /// Lê a área de extensão de uma mensagem JÁ autenticada. Hoje: a pública X-Wing do par.
+    private static func absorb(_ ext: Data, into st: inout RatchetState) {
+        guard pqEnabled(st), !ext.isEmpty else { return }
+        for rec in extRecords(ext) where rec.type == extPQKey && rec.value.count == XWing.publicKeyLength {
+            st.pqDormant = nil                               // o par sabe elevar: voltamos a anunciar
+            if st.pqSent != true { st.pqPeerPub = rec.value }
+        }
+    }
+
+    private static func encapsulate(to pk: Data) throws -> (sharedSecret: Data, ciphertext: Data) {
+        do { return try XWing.encapsulate(to: pk) } catch { throw RatchetError.malformed }
     }
 
     // MARK: - KDFs (sobre HKDF/HMAC-SHA256)
@@ -199,6 +365,15 @@ public enum DoubleRatchet {
     /// KDF da raiz: (novaRK, chainKey) = HKDF(salt = RK, ikm = saída-DH). 64 bytes → 32 + 32.
     private static func kdfRK(rk: Data, dhOut: Data) -> (rk: Data, ck: Data) {
         let out = hkdf(ikm: dhOut, salt: rk, info: rkInfo, outputByteCount: 64)
+        return (out.subdata(in: 0..<32), out.subdata(in: 32..<64))
+    }
+
+    /// KDF da raiz ELEVADO: igual ao clássico, com o segredo do KEM concatenado ao DH e rótulo
+    /// próprio. Rótulo diferente = tirar o `ct` do cabeçalho nunca cai na derivação clássica.
+    /// O X-Wing já amarra texto cifrado e chave pública dentro do `ss`; o cabeçalho (com o `ct`)
+    /// ainda é AAD de cada mensagem.
+    private static func kdfRKPQ(rk: Data, dhOut: Data, ss: Data) -> (rk: Data, ck: Data) {
+        let out = hkdf(ikm: dhOut + ss, salt: rk, info: rkInfoPQ, outputByteCount: 64)
         return (out.subdata(in: 0..<32), out.subdata(in: 32..<64))
     }
 
@@ -228,29 +403,41 @@ public enum DoubleRatchet {
 
     // MARK: - Wire (header/parse/armor) e AEAD
 
-    private static func makeHeader(dhPub: Data, pn: UInt32, n: UInt32) -> Data {
-        var h = Data(capacity: headerLen)
-        h.append(magic); h.append(version1); h.append(dhPub)
+    private static func makeHeader(dhPub: Data, pn: UInt32, n: UInt32, ct: Data? = nil) -> Data {
+        var h = Data(capacity: ct == nil ? headerLen : headerLenV2)
+        h.append(magic); h.append(ct == nil ? version1 : version2); h.append(dhPub)
         appendU32(&h, pn); appendU32(&h, n)
+        if let ct { h.append(ct) }
         return h
     }
 
-    private struct ParsedMsg { let dhPub: Data; let pn: UInt32; let n: UInt32; let header: Data; let sealed: Data }
+    private struct ParsedMsg {
+        let dhPub: Data; let pn: UInt32; let n: UInt32
+        let ct: Data?                   // texto cifrado do KEM (só no v2)
+        let header: Data; let sealed: Data
+    }
 
     private static func parse(_ armored: String) throws -> ParsedMsg {
         guard let payload = extractPayload(armored) else { throw RatchetError.malformed }
         guard payload.count >= headerLen + sealedMin else { throw RatchetError.malformed }
         guard payload.subdata(in: 0..<4) == magic else { throw RatchetError.malformed }
-        guard payload[4] == version1 else { throw RatchetError.unsupportedVersion }
+        let hLen: Int
+        switch payload[4] {
+        case version1: hLen = headerLen
+        case version2: hLen = headerLenV2
+        default: throw RatchetError.unsupportedVersion
+        }
+        guard payload.count >= hLen + sealedMin else { throw RatchetError.malformed }
         let dhPub = payload.subdata(in: 5..<37)
         let pn = readU32(payload.subdata(in: 37..<41))
         let n = readU32(payload.subdata(in: 41..<45))
-        let header = payload.subdata(in: 0..<headerLen)
-        let sealed = payload.subdata(in: headerLen..<payload.count)
-        return ParsedMsg(dhPub: dhPub, pn: pn, n: n, header: header, sealed: sealed)
+        let ct = hLen == headerLenV2 ? payload.subdata(in: headerLen..<headerLenV2) : nil
+        let header = payload.subdata(in: 0..<hLen)
+        let sealed = payload.subdata(in: hLen..<payload.count)
+        return ParsedMsg(dhPub: dhPub, pn: pn, n: n, ct: ct, header: header, sealed: sealed)
     }
 
-    private static func open(_ sealed: Data, mk: Data, aad: Data) -> Data? {
+    private static func open(_ sealed: Data, mk: Data, aad: Data) -> (plaintext: Data, ext: Data)? {
         guard let padded = AEAD.open(sealed, key: SymmetricKey(data: mk), aad: aad) else { return nil }
         return unpad(padded)
     }
@@ -265,19 +452,49 @@ public enum DoubleRatchet {
 
     // MARK: - Padding anti-metadado (idêntico ao SecureMessage: dentro do AEAD)
 
-    private static func pad(_ plaintext: Data) -> Data {
-        var body = Data(capacity: 4 + plaintext.count)
+    private static func pad(_ plaintext: Data, ext: Data = Data()) -> Data {
+        var body = Data(capacity: 4 + plaintext.count + ext.count)
         appendU32(&body, UInt32(truncatingIfNeeded: plaintext.count))
         body.append(plaintext)
-        let target = ((body.count + padBlock - 1) / padBlock) * padBlock
+        // O balde do CLARO é calculado como sempre; a extensão soma um múltiplo FIXO de 256 por cima.
+        // Assim anunciar a chave desloca o tamanho por uma constante e não muda quais comprimentos
+        // de mensagem são indistinguíveis entre si.
+        let target = roundUp(body.count) + roundUp(ext.count)
+        body.append(ext)                // área de extensão: depois do claro, antes dos zeros
         if body.count < target { body.append(Data(count: target - body.count)) }
         return body
     }
-    private static func unpad(_ padded: Data) -> Data? {
+    private static func roundUp(_ n: Int) -> Int { ((n + padBlock - 1) / padBlock) * padBlock }
+
+    /// Devolve o claro e o que veio DEPOIS dele (área de extensão + zeros).
+    private static func unpad(_ padded: Data) -> (plaintext: Data, ext: Data)? {
         guard padded.count >= 4 else { return nil }
         let len = Int(readU32(padded.subdata(in: 0..<4)))
         guard len >= 0, 4 + len <= padded.count else { return nil }
-        return padded.subdata(in: 4..<(4 + len))
+        return (padded.subdata(in: 4..<(4 + len)), padded.subdata(in: (4 + len)..<padded.count))
+    }
+
+    // MARK: - Área de extensão (TLV dentro do AEAD)
+
+    private static func extRecord(type: UInt8, value: Data) -> Data {
+        var r = Data([extMarker, type, UInt8(value.count >> 8), UInt8(value.count & 0xff)])
+        r.append(value)
+        return r
+    }
+
+    /// Lê os registros em sequência e para no primeiro byte que não abre registro (os zeros do
+    /// padding) ou no primeiro registro truncado. Nunca lança: extensão ruim é extensão ausente.
+    private static func extRecords(_ ext: Data) -> [(type: UInt8, value: Data)] {
+        let b = [UInt8](ext)
+        var out: [(type: UInt8, value: Data)] = []
+        var i = 0
+        while b.count - i >= 4, b[i] == extMarker {
+            let len = Int(b[i + 2]) << 8 | Int(b[i + 3])
+            guard b.count - (i + 4) >= len else { break }
+            out.append((b[i + 1], Data(b[(i + 4)..<(i + 4 + len)])))
+            i += 4 + len
+        }
+        return out
     }
 
     // MARK: - Helpers de bytes

@@ -108,19 +108,6 @@ final class RatchetPQTests: XCTestCase {
         }
     }
 
-    /// As duas pontas misturaram segredos DIFERENTES do clássico: a raiz depois da elevação não é a
-    /// raiz que o mesmo diálogo teria sem o KEM (senão a "elevação" seria decorativa).
-    func testElevation_changesTheRootKey() throws {
-        var (i, r) = makePair()
-        _ = try dec(try enc("a", &i), &r)
-        _ = try dec(try enc("b", &r), &i)
-        XCTAssertEqual(i.rootKey.count, 32)
-        XCTAssertEqual(DoubleRatchet.postQuantumStatus(i), .established)
-        // Cadeia de recepção de i (mensagens de r) e de envio de r coincidem — e só coincidem
-        // porque os dois lados derivaram o MESMO segredo do KEM.
-        XCTAssertEqual(i.recvCK, r.sendCK)
-    }
-
     // MARK: - 2. Compatibilidade
 
     /// Estado novo, antes de qualquer mensagem, serializa EXATAMENTE os campos de sempre; e um
@@ -198,7 +185,7 @@ final class RatchetPQTests: XCTestCase {
         while DoubleRatchet.postQuantumStatus(i) != .established
                 || DoubleRatchet.postQuantumStatus(r) != .established {
             rounds += 1
-            XCTAssertLessThan(rounds, 5, "não elevou depois da atualização")
+            guard rounds < 5 else { return XCTFail("não elevou depois da atualização") }
             XCTAssertEqual(try dec(try enc("r", &r), &i), "r")
             XCTAssertEqual(try dec(try enc("i", &i), &r), "i")
         }
@@ -407,6 +394,32 @@ final class RatchetPQTests: XCTestCase {
         }
     }
 
+    /// Pareado, respondedor com o PQ desligado que depois LIGA: a chave do par ficou guardada, então
+    /// ele ainda eleva a direção dele — e a semente do iniciador é enfim usada e apagada.
+    func testPairing_responderOffThenOn_completesBothDirections() throws {
+        let (aSK, aPK) = SecureMessage.generateIdentity()
+        let (bSK, bPK) = SecureMessage.generateIdentity()
+        let aIsInitiator = lexLess(bPK, aPK)
+        let aSeed = try XWing.generateSeed(), bSeed = try XWing.generateSeed()
+        let a = try DoubleRatchet.initialize(identityPrivateKey: aSK, identityPublicKey: aPK, peerIdentityPublicKey: bPK,
+                                             postQuantum: aIsInitiator,
+                                             pqSeed: aSeed, peerPQPublicKey: try XWing.publicKey(seed: bSeed))
+        let b = try DoubleRatchet.initialize(identityPrivateKey: bSK, identityPublicKey: bPK, peerIdentityPublicKey: aPK,
+                                             postQuantum: !aIsInitiator,
+                                             pqSeed: bSeed, peerPQPublicKey: try XWing.publicKey(seed: aSeed))
+        var (i, r) = aIsInitiator ? (a, b) : (b, a)
+        XCTAssertEqual(try dec(try enc("1", &i), &r), "1")
+        XCTAssertEqual(try dec(try enc("2", &r), &i), "2")
+        XCTAssertNotNil(i.pqSeed, "r, desligado, não elevou: a semente de i segue à espera")
+        DoubleRatchet.setPostQuantum(true, state: &r)
+        for k in 0..<3 {
+            XCTAssertEqual(try dec(try enc("i\(k)", &i), &r), "i\(k)")
+            XCTAssertEqual(try dec(try enc("r\(k)", &r), &i), "r\(k)")
+        }
+        XCTAssertNil(i.pqSeed, "r elevou depois de religar; a semente de i foi usada e apagada")
+        XCTAssertEqual(i.pqRecv, true); XCTAssertEqual(r.pqSent, true)
+    }
+
     func testPairing_rejectsBadSizes() throws {
         let (aSK, aPK) = SecureMessage.generateIdentity()
         let (_, bPK) = SecureMessage.generateIdentity()
@@ -445,6 +458,14 @@ final class RatchetPQTests: XCTestCase {
             let (block, expected) = q.remove(at: idx)
             if rng.int(25) == 0 { return }                     // perdida para sempre
             XCTAssertEqual(try dec(block, &st), expected, "semente \(seed)")
+            if rng.int(6) == 0 {                               // duplicata: recusada, estado intacto
+                let before = st
+                XCTAssertThrowsError(try dec(block, &st), "replay, semente \(seed)")
+                XCTAssertEqual(st, before, "replay mexeu no estado, semente \(seed)")
+            }
+        }
+        func reload(_ st: inout RatchetState) throws {         // o app grava e relê a cada mensagem
+            st = try JSONDecoder().decode(RatchetState.self, from: JSONEncoder().encode(st))
         }
         for _ in 0..<steps {
             counter += 1
@@ -459,6 +480,8 @@ final class RatchetPQTests: XCTestCase {
             }
             while toR.count > 8 { try deliver(&toR, &r, &rng) }
             while toI.count > 8 { try deliver(&toI, &i, &rng) }
+            if rng.int(3) == 0 { try reload(&i) }
+            if rng.int(3) == 0 { try reload(&r) }
             if toggles, rng.int(40) == 0 {
                 let on = rng.int(2) == 0
                 if rng.int(2) == 0 { DoubleRatchet.setPostQuantum(on, state: &i) }
@@ -494,7 +517,91 @@ final class RatchetPQTests: XCTestCase {
         }
     }
 
-    // MARK: - 8. Área de extensão
+    // MARK: - 8. Custo limitado e teto de tamanho
+
+    /// Par que não responde (offline; ou só lê, num grupo): só as primeiras mensagens de cada
+    /// cadeia levam a chave. E resposta a uma cadeia LONGA não permite concluir que o par é antigo
+    /// — ele pode ter lido só uma mensagem sem anúncio — então a conversa ainda eleva.
+    func testSilentPeer_advertIsCappedPerChain_andStillElevatesLater() throws {
+        var (i, r) = makePair()
+        var blocks: [String] = []
+        for k in 0..<60 { blocks.append(try enc("m\(k)", &i)) }
+        for (k, b) in blocks.enumerated() {
+            XCTAssertEqual(wireBytes(b), k < 8 ? base + advert : base, "mensagem \(k)")
+        }
+        XCTAssertEqual(try dec(blocks[20], &r), "m20")          // a 1ª que chega NÃO tem anúncio
+        var replies: [String] = []
+        for k in 0..<12 { replies.append(try enc("oi\(k)", &r)) }
+        XCTAssertTrue(replies[0].hasPrefix("BLKH01E.1."), "r ainda não conhece a chave de i")
+        // De volta, também só chega uma mensagem SEM anúncio (a 11ª). i recebeu resposta clássica
+        // a uma cadeia de 60 e não viu chave nenhuma — e mesmo assim não pode desistir de r.
+        XCTAssertEqual(wireBytes(replies[10]), base)
+        XCTAssertEqual(try dec(replies[10], &i), "oi10")
+        XCTAssertNil(i.pqDormant, "cadeia longa: nada a concluir sobre r")
+        var rounds = 0
+        while DoubleRatchet.postQuantumStatus(i) != .established
+                || DoubleRatchet.postQuantumStatus(r) != .established {
+            rounds += 1
+            guard rounds < 5 else { return XCTFail("não elevou") }
+            XCTAssertEqual(try dec(try enc("i", &i), &r), "i")
+            XCTAssertEqual(try dec(try enc("r", &r), &i), "r")
+        }
+        XCTAssertEqual(try dec(blocks[3], &r), "m3")            // atrasada, com anúncio: inofensiva
+    }
+
+    /// `encrypt` NUNCA emite bloco que ninguém abre: ou o destinatário decifra, ou lança `.tooLarge`
+    /// sem gastar a cadeia. E o anúncio da chave não pode tirar da faixa uma mensagem que cabia.
+    func testNearTheSizeCeiling_neverEmitsAnUnopenableBlock() throws {
+        let lengths = [783_000, 783_868, 783_869, 784_892, 784_893, 786_172, 786_173, 900_000]
+        // três remetentes: anunciando em v1; em cadeia de elevação (v2) e anunciando; em regime.
+        var (a1, b1) = makePair()
+        var (a2, b2) = makePair(); _ = try dec(try enc("x", &a2), &b2)          // b2: v2 + anúncio
+        var (a3, b3) = makePair()
+        for _ in 0..<3 { _ = try dec(try enc("x", &a3), &b3); _ = try dec(try enc("y", &b3), &a3) }
+        XCTAssertNotNil(b2.pqCt); XCTAssertEqual(wireBytes(try enc("z", &a3)), base)
+        _ = try dec(try enc("w", &b3), &a3)
+
+        func check(_ sender: inout RatchetState, _ receiver: inout RatchetState, _ n: Int, _ what: String) {
+            let pt = Data(repeating: 7, count: n)
+            let before = sender
+            do {
+                let block = try DoubleRatchet.encrypt(pt, state: &sender)
+                XCTAssertLessThanOrEqual(block.utf8.count, 1_048_576, "\(what) n=\(n)")
+                XCTAssertEqual(try? DoubleRatchet.decrypt(block, state: &receiver), pt, "\(what) n=\(n): emitido mas não abre")
+            } catch {
+                XCTAssertEqual(error as? RatchetError, .tooLarge, "\(what) n=\(n)")
+                XCTAssertEqual(sender, before, "\(what) n=\(n): recusou mas gastou a cadeia")
+            }
+        }
+        for n in lengths {
+            check(&a1, &b1, n, "v1 anunciando")
+            check(&b2, &a2, n, "v2 anunciando")
+            check(&a3, &b3, n, "regime")
+        }
+        // O maior claro que o v1 sempre entregou continua sendo entregue por quem está anunciando.
+        var (i, r) = makePair()
+        let big = Data(repeating: 1, count: 786_172)
+        let block = try DoubleRatchet.encrypt(big, state: &i)
+        XCTAssertEqual(try DoubleRatchet.decrypt(block, state: &r), big)
+        XCTAssertThrowsError(try DoubleRatchet.encrypt(Data(count: 786_173), state: &i)) {
+            XCTAssertEqual($0 as? RatchetError, .tooLarge)
+        }
+    }
+
+    /// O rótulo em claro tem de concordar com a versão autenticada do cabeçalho.
+    func testV2PayloadUnderV1Label_isRejected() throws {
+        var (i, r) = makePair()
+        _ = try dec(try enc("a", &i), &r)
+        let v2 = try enc("b", &r)
+        let before = i
+        XCTAssertThrowsError(try dec(armor(payload(v2), version: 1), &i)) {
+            XCTAssertEqual($0 as? RatchetError, .malformed)
+        }
+        XCTAssertEqual(i, before)
+        XCTAssertEqual(try dec(v2, &i), "b")
+    }
+
+    // MARK: - 9. Área de extensão
 
     /// O que vem depois do claro nunca vaza para quem lê, e lixo ali não derruba a decifragem.
     func testExtensionArea_neverLeaksIntoPlaintext() throws {

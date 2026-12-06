@@ -7,6 +7,7 @@ public enum RatchetError: Error, Equatable {
     case undecryptable          // AEAD falhou (chave errada / adulteração / fora de sincronia)
     case notReady               // o RESPONDEDOR ainda não recebeu a 1ª mensagem, não pode enviar
     case skipLimitExceeded      // gap de mensagens fora de ordem além do teto (anti-DoS)
+    case tooLarge               // o bloco passaria do teto que TODO leitor aceita: ninguém conseguiria abrir
 }
 
 /// Estado de uma SESSÃO Double Ratchet com um contato. Opaco para o app — é só guardado cifrado no
@@ -25,7 +26,9 @@ public struct RatchetState: Codable, Equatable {
     var skipped: [SkippedKey]   // chaves de mensagens puladas (fora de ordem), com teto
 
     // ---- Pós-quântico (v2). Tudo OPCIONAL: estado gravado por versões anteriores decodifica igual,
-    // e uma conversa que nunca eleva continua serializando exatamente os campos de sempre. ----
+    // e um estado recém-criado serializa exatamente os campos de sempre (os pq só aparecem depois
+    // do 1º envio). Versão anterior que leia um estado novo ignora estes campos — por isso VOLTAR
+    // de versão no meio de uma elevação dessincroniza a conversa (ver THREAT-MODEL). ----
     var pqOff: Bool? = nil        // PQ desligado nesta sessão (clássico puro)
     var pqSeed: Data? = nil       // NOSSA semente X-Wing desta conversa; apagada ao decapsular (FS pós-quântico)
     var pqPeerPub: Data? = nil    // pública X-Wing anunciada pelo par; apagada quando encapsulamos
@@ -104,6 +107,13 @@ public enum DoubleRatchet {
     private static let padBlock = 256
     private static let maxSkip = 100                        // teto de mensagens fora de ordem (escopo A)
     private static let maxArmoredBytes = 2_000_000
+    /// Teto do bloco armado que `SecureMessage.extractToken` aceita — em TODAS as versões publicadas.
+    /// Bloco maior que isto não abre em lugar nenhum; `encrypt` recusa antes de gastar a cadeia.
+    private static let maxTokenChars = 1_048_576
+    /// Quantas mensagens de cada cadeia de envio levam o anúncio da chave (as primeiras). Limita o
+    /// custo para um par que não responde (offline, ou que só lê num grupo): 8 × 1,3 KB por cadeia
+    /// em vez de 1,3 KB por mensagem para sempre.
+    private static let advertPerChain: UInt32 = 8
 
     // Separadores de domínio do HKDF (nunca reusar entre propósitos).
     private static let skSalt = Data("BLKH01E/ratchet-sk-v1".utf8)
@@ -172,7 +182,7 @@ public enum DoubleRatchet {
                                   sendN: 0, recvN: 0, prevN: 0, skipped: [])
             if !postQuantum { st.pqOff = true }
             st.pqSeed = pqSeed       // idem: quem entregou uma pública tem de conseguir decapsular
-            if pqOn { st.pqPeerPub = peerPQPublicKey }
+            st.pqPeerPub = peerPQPublicKey   // guardada mesmo desligado: religar o PQ volta a poder elevar
             if paired { st.pqDormant = true }
             return st
         }
@@ -200,21 +210,32 @@ public enum DoubleRatchet {
     // MARK: - Encriptar
 
     /// Cifra a próxima mensagem, avançando a cadeia de envio (forward secrecy). Devolve o bloco
-    /// `BLKH01E.…`. Lança `.notReady` se você é o responder e ainda não recebeu a 1ª mensagem.
+    /// `BLKH01E.…`. Lança `.notReady` se você é o responder e ainda não recebeu a 1ª mensagem, e
+    /// `.tooLarge` (SEM gastar a cadeia) se o bloco passaria do teto que os leitores aceitam.
     public static func encrypt(_ plaintext: Data, state: inout RatchetState) throws -> String {
         var st = state
         guard let cks = st.sendCK else { throw RatchetError.notReady }
         let (mk, nextCK) = kdfCK(cks)
+        let headerBytes = st.pqCt == nil ? headerLen : headerLenV2
+        guard armoredChars(headerBytes: headerBytes, plaintext: plaintext.count, ext: 0) <= maxTokenChars else {
+            throw RatchetError.tooLarge
+        }
 
         // Anúncio: enquanto o par não tiver elevado na direção dele, nossa pública X-Wing vai na
-        // área de extensão (dentro do AEAD). A semente nasce aqui, sob demanda, e é desta conversa.
+        // área de extensão (dentro do AEAD) das PRIMEIRAS mensagens de cada cadeia de envio. A
+        // semente nasce aqui, sob demanda, e é desta conversa. Mensagem que só cabe sem o anúncio
+        // vai sem ele: o anúncio nunca custa uma entrega.
         var ext = Data()
-        if pqEnabled(st), st.pqRecv != true, st.pqDormant != true {
+        if pqEnabled(st), st.pqRecv != true, st.pqDormant != true, st.sendN < advertPerChain,
+           armoredChars(headerBytes: headerBytes, plaintext: plaintext.count,
+                        ext: 4 + XWing.publicKeyLength) <= maxTokenChars {
             if st.pqSeed == nil { st.pqSeed = try? XWing.generateSeed() }
             if let seed = st.pqSeed, let pk = try? XWing.publicKey(seed: seed) {
                 ext = extRecord(type: extPQKey, value: pk)
                 if st.pqAdvFrom == nil { st.pqAdvFrom = st.sendN }
             }
+        } else if st.sendN < advertPerChain {
+            st.pqAdvFrom = nil           // esta mensagem foi sem anúncio: a cadeia não está "toda anunciada"
         }
 
         // Cadeia de elevação → cabeçalho v2 com o texto cifrado do KEM; senão, v1 como sempre.
@@ -272,7 +293,7 @@ public enum DoubleRatchet {
 
     /// É um bloco de ratchet (magic `BHR1`)? Usado pelo app para rotear entre ratchet / SecureMessage.
     public static func isRatchetMessage(_ text: String) -> Bool {
-        guard let payload = extractPayload(text), payload.count >= 5 else { return false }
+        guard let payload = extractPayload(text)?.payload, payload.count >= 5 else { return false }
         return payload.subdata(in: 0..<4) == magic
     }
 
@@ -302,10 +323,14 @@ public enum DoubleRatchet {
     /// cadeia de recepção nova. Se a mensagem trouxe texto cifrado do KEM (cabeçalho v2), o segredo
     /// decapsulado entra na raiz junto com o DH — é aqui que a direção do par vira pós-quântica.
     private static func recvStep(_ st: inout RatchetState, newRemote: Data, ct: Data?) throws {
-        // O par abriu cadeia nova em resposta à nossa. Se anunciamos a chave nela DESDE a 1ª
-        // mensagem e mesmo assim ele não elevou, ele não sabe (ou não quer) elevar: paramos de
-        // carregar 1,2 KB por mensagem. Um anúncio dele reativa (ver `absorb`).
-        if pqEnabled(st), st.pqRecv != true, ct == nil, st.pqAdvFrom == 0 { st.pqDormant = true }
+        // O par abriu cadeia nova em resposta à nossa. Se TODA mensagem dela levou o anúncio (ele
+        // começou na 1ª e a cadeia não passou do teto de anúncios) e mesmo assim ele não elevou, ele
+        // não sabe (ou não quer) elevar: paramos de anunciar. Um anúncio dele reativa (ver `absorb`).
+        // Cadeia mais longa que o teto não permite concluir nada — ele pode ter lido só uma das
+        // mensagens sem anúncio — então seguimos anunciando na próxima.
+        if pqEnabled(st), st.pqRecv != true, ct == nil, st.pqAdvFrom == 0, st.sendN <= advertPerChain {
+            st.pqDormant = true
+        }
 
         st.prevN = st.sendN
         st.sendN = 0
@@ -418,8 +443,14 @@ public enum DoubleRatchet {
         let header: Data; let sealed: Data
     }
 
+    /// Tamanho em caracteres do bloco armado, calculado ANTES de cifrar.
+    private static func armoredChars(headerBytes: Int, plaintext: Int, ext: Int) -> Int {
+        let payload = headerBytes + sealedMin + roundUp(4 + plaintext) + roundUp(ext)
+        return "BLKH01E.1.".utf8.count + (payload * 4 + 2) / 3
+    }
+
     private static func parse(_ armored: String) throws -> ParsedMsg {
-        guard let payload = extractPayload(armored) else { throw RatchetError.malformed }
+        guard let (label, payload) = extractPayload(armored) else { throw RatchetError.malformed }
         guard payload.count >= headerLen + sealedMin else { throw RatchetError.malformed }
         guard payload.subdata(in: 0..<4) == magic else { throw RatchetError.malformed }
         let hLen: Int
@@ -429,6 +460,9 @@ public enum DoubleRatchet {
         default: throw RatchetError.unsupportedVersion
         }
         guard payload.count >= hLen + sealedMin else { throw RatchetError.malformed }
+        // O número em claro no rótulo tem de dizer o mesmo que o byte de versão autenticado. Só o
+        // v2 é conferido: o v1 sempre foi lido sem olhar o rótulo, e continua.
+        if payload[4] == version2, label != "2" { throw RatchetError.malformed }
         let dhPub = payload.subdata(in: 5..<37)
         let pn = readU32(payload.subdata(in: 37..<41))
         let n = readU32(payload.subdata(in: 41..<45))
@@ -443,12 +477,12 @@ public enum DoubleRatchet {
         return unpad(padded)
     }
 
-    private static func extractPayload(_ text: String) -> Data? {
+    private static func extractPayload(_ text: String) -> (label: String, payload: Data)? {
         guard text.utf8.count <= maxArmoredBytes,
               let token = SecureMessage.extractToken(from: text) else { return nil }
         let parts = token.split(separator: ".")
-        guard parts.count == 3 else { return nil }
-        return base64urlDecode(String(parts[2]))
+        guard parts.count == 3, let payload = base64urlDecode(String(parts[2])) else { return nil }
+        return (String(parts[1]), payload)
     }
 
     // MARK: - Padding anti-metadado (idêntico ao SecureMessage: dentro do AEAD)

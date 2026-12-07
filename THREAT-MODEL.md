@@ -34,6 +34,11 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
     **dentro** do AEAD das primeiras mensagens. Quem recebe encapsula; o segredo entra na raiz do
     ratchet junto com o DH (`HKDF(DH ‖ ss)`), e a semente é apagada depois de usada. Híbrido: se
     o ML-KEM cair, o X25519 ainda segura. Sem etapa nova para o usuário e sem servidor.
+  - **renovação pós-quântica (1.10.0):** a troca acima se REPETE ao longo da conversa. De tempos
+    em tempos um lado gera um par X-Wing novo e o anuncia (registro com número de época); o par
+    encapsula na cadeia seguinte e o segredo novo entra na raiz. Cadência padrão: uma mistura a
+    cada ~10 idas e voltas ou ~12 h de conversa viva, alternando a direção. É o que dá
+    recuperação pós-comprometimento também contra quem quebra DH.
   - **Padding anti-metadado** em todos: o tamanho só revela o balde de 256 bytes.
 - **Transporte-agnóstico:** o bloco cifrado viaja por qualquer canal (WhatsApp, AirDrop, relays
   públicos Nostr, rede local). O canal é considerado **hostil por padrão**.
@@ -76,9 +81,15 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
   - **Autenticação continua clássica.** A chave X-Wing é autenticada pelo canal X25519. Um
     adversário com computador quântico **no momento da conversa** poderia se passar pelo
     contato. Não é ataque retroativo; é a mesma escolha do PQXDH (Signal) e do PQ3 (Apple).
-  - **Uma mistura por direção, não uma catraca PQ contínua.** Estado do ratchet roubado **e**
-    computador quântico: o adversário acompanha a conversa, porque a recuperação
-    pós-comprometimento depende só de DH novo. Catraca PQ contínua está no roteiro.
+  - **A cura pós-quântica vem na renovação, não a cada mensagem.** Estado do ratchet roubado
+    **e** capacidade de quebrar DH: o adversário acompanha a conversa **até a próxima renovação**
+    e a perde ali. A janela é a cadência (~10 idas e voltas ou ~12 h com a conversa viva);
+    conversa parada não renova — a renovação acontece quando alguém volta a escrever. Apple (PQ3)
+    e Signal (SPQR) fazem a mesma escolha de renovar periodicamente; o Signal dilui a chave em
+    pedaços por mensagem, nós a mandamos inteira no começo de uma cadeia.
+  - **Renovação exige os dois lados na 1.10.0+.** Com um par na 1.9.0 a conversa fica na mistura
+    inicial (protegida contra "colher agora", sem a cura acima); o lado novo tenta, não tem eco e
+    para de anunciar.
   - **Par em versão antiga (ou sistema anterior ao iOS 26):** a conversa fica clássica — e o
     estado (`postQuantumStatus`) diz isso; nada é prometido em silêncio.
   - **Modo 2** (mensagem avulsa para contato) segue clássico. Roteiro: modo 3 = DH estático +
@@ -126,11 +137,16 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
    plaintext parcial/errado. Byte-flip em **toda** posição dos blocos falha (suíte de fuzz).
 2. **Formatos de fio congelados** (`SecureMessage` v1; ratchet v1 e v2): mudanças exigem bump de
    versão com migração; vetores congelados + vetores RFC + interop Python independente na suíte
-   (351 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
+   (362 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
    é a única adição feita a um formato já congelado, e só porque todo leitor v1 publicado ignora
    o que vem depois do tamanho declarado — provado contra o ratchet 1.8.0 de verdade: uma cópia
    congelada dele roda dentro da suíte (`RatchetLegacy180Tests`), e `Tools/cross_version_check.py`
    repete a prova com os dois binários em processos separados.
+2b. **A renovação nunca custa uma mensagem, e chave usada não volta.** Anúncio de renovação
+   perdido, atrasado ou em dobro só atrasa a renovação; anúncio de uma época já usada (cuja
+   semente foi apagada) é ignorado; um par que não sabe renovar nunca recebe um segundo texto
+   cifrado. Provado por busca exaustiva de agendas curtas com renovação a cada cadeia, com o
+   1.8.0 de oráculo, e contra os ratchets 1.8.0 e 1.9.0 de verdade dentro da suíte.
 2a. **A elevação nunca custa uma mensagem.** Par antigo, atualização no meio da conversa, perda,
    fora de ordem, freio desligando o PQ: tudo o que é entregue abre (agendas aleatórias na suíte).
    v2 só é enviado a quem anunciou chave. Rebaixamento (arrancar o texto cifrado do KEM) falha
@@ -151,7 +167,7 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
 
 ## 6. Verifique você mesmo
 
-- `swift test` — 351 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
+- `swift test` — 362 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
   Argon2id cruzado com a referência PHC, fuzz determinístico, propriedades do ratchet (FS, healing
   pós-comprometimento, teto FIFO das chaves puladas, fronteiras e quantização do padding) e da
   elevação pós-quântica (par clássico, atualização no meio, perda, adulteração, rebaixamento).

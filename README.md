@@ -15,8 +15,10 @@ de fio que cifram o cofre e as mensagens. A regra de ouro é superfície mínima
   Signal, sem servidor) — forward secrecy e recuperação pós-comprometimento.
 - **Pós-quântico híbrido:** a conversa mistura um segredo **X-Wing** (X25519 + ML-KEM-768, nativo
   do CryptoKit) na raiz do ratchet, sozinha, na primeira resposta — contra "colher agora, decifrar
-  depois". Sem servidor de pré-chaves: a chave viaja dentro do canal já cifrado. Limites em
-  [`THREAT-MODEL.md`](THREAT-MODEL.md) §4.
+  depois". Sem servidor de pré-chaves: a chave viaja dentro do canal já cifrado. E a troca se
+  **renova ao longo da conversa** (chave X-Wing nova de tempos em tempos, semente apagada depois
+  de usada): quem rouba o estado da conversa e consegue quebrar DH perde o acesso na renovação
+  seguinte. Limites em [`THREAT-MODEL.md`](THREAT-MODEL.md) §4.
 - **Anti-metadado:** padding com quantização de 256 bytes dentro do AEAD.
 - **Deniabilidade:** suporte a cofre falso com custo de KDF uniforme (sem oráculo de timing).
 
@@ -26,7 +28,7 @@ falhas no [`SECURITY.md`](SECURITY.md).
 ## Verifique você mesmo
 
 ```bash
-swift test                              # 351 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
+swift test                              # 362 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
 python3 Tools/interop_check.py selftest # interop independente em Python (PyCA + argon2-cffi)
 
 # Ratchet e elevação pós-quântica, por uma implementação que não compartilha código com esta:
@@ -54,6 +56,11 @@ python3 Tools/cross_version_check.py
   sem mexer no estado, e toda conversa fecha elevada. `BLKH01E_DEEP=1 swift test --filter
   RatchetExhaustiveTests` vai dois níveis além. `RatchetPQFuzzTests.swift` troca cada byte dos
   blocos novos (v1 com anúncio, v2) e ataca o parser da área de extensão.
+- **Renovação:** `RatchetRenewalTests.swift` — cadência e alternância; o adversário com o estado
+  roubado E os segredos de DH de cada passo, que acompanha a conversa até a renovação e a perde
+  ali; chave usada que não volta; e o ratchet **1.9.0** de verdade (`Legacy190Ratchet.swift`), que
+  não sabe renovar e nunca recebe o que não entende. O verificador Python renova junto com o
+  binário Swift, nos dois papéis.
 - **Compatibilidade entre versões:** o ratchet 1.8.0, copiado sem alteração para dentro da suíte
   (`Legacy180Ratchet.swift`), conversa com o núcleo novo a cada `swift test`
   (`RatchetLegacy180Tests.swift`): lê tudo o que o novo envia, nunca recebe v2, e um estado

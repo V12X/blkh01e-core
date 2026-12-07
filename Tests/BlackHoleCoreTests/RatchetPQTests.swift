@@ -33,8 +33,10 @@ final class RatchetPQTests: XCTestCase {
         for (x, y) in zip(a, b) where x != y { return x < y }
         return a.count < b.count
     }
-    private func enc(_ s: String, _ st: inout RatchetState) throws -> String {
-        try DoubleRatchet.encrypt(Data(s.utf8), state: &st)
+    /// Sem renovação por padrão: estes testes fixam a elevação INICIAL e o tamanho em regime. A
+    /// renovação tem a sua suíte (RatchetRenewalTests) e a sua agenda aleatória aqui embaixo.
+    private func enc(_ s: String, _ st: inout RatchetState, policy: RenewalPolicy = .never) throws -> String {
+        try DoubleRatchet.encrypt(Data(s.utf8), state: &st, maxTokenChars: DoubleRatchet.maxTokenChars, policy: policy)
     }
     private func dec(_ block: String, _ st: inout RatchetState) throws -> String {
         String(decoding: try DoubleRatchet.decrypt(block, state: &st), as: UTF8.self)
@@ -446,7 +448,7 @@ final class RatchetPQTests: XCTestCase {
     /// Envia/entrega em ordem aleatória, com reordenação, perda e (opcional) o PQ ligando e
     /// desligando no meio. Invariante: TODA mensagem entregue abre com o texto certo.
     private func runSchedule(seed: UInt64, initiatorPQ: Bool, responderPQ: Bool, toggles: Bool,
-                             steps: Int = 400) throws -> (RatchetState, RatchetState) {
+                             steps: Int = 400, policy: RenewalPolicy = .never) throws -> (RatchetState, RatchetState) {
         var rng = RNG(s: seed)
         var (i, r) = makePair(initiatorPQ: initiatorPQ, responderPQ: responderPQ)
         var toR: [(String, String)] = [], toI: [(String, String)] = []
@@ -471,10 +473,10 @@ final class RatchetPQTests: XCTestCase {
             counter += 1
             switch rng.int(10) {
             case 0..<3:
-                let t = "i\(counter)"; toR.append((try enc(t, &i), t))
+                let t = "i\(counter)"; toR.append((try enc(t, &i, policy: policy), t))
             case 3..<6:
                 let t = "r\(counter)"
-                if let b = try? enc(t, &r) { toI.append((b, t)) }      // respondedor antes da 1ª: notReady
+                if let b = try? enc(t, &r, policy: policy) { toI.append((b, t)) }   // respondedor antes da 1ª: notReady
             case 6..<8: try deliver(&toR, &r, &rng)
             default: try deliver(&toI, &i, &rng)
             }
@@ -505,6 +507,27 @@ final class RatchetPQTests: XCTestCase {
                 XCTAssertNil(st.pqSeed, "semente \(seed)"); XCTAssertNil(st.pqCt, "semente \(seed)")
             }
             XCTAssertEqual(wireBytes(try enc("x", &i)), base, "semente \(seed)")
+        }
+    }
+
+    /// As mesmas agendas, agora com a renovação em cadência AGRESSIVA (a cada 2 cadeias): chaves
+    /// novas nascendo e sendo usadas no meio de perda, reordenação, replay e gravar/reler. Toda
+    /// mensagem entregue abre, e a conversa de fato renovou várias vezes.
+    func testRandomSchedules_withAggressiveRenewal_alwaysDeliver_andKeepRenewing() throws {
+        let fast = RenewalPolicy(everyTurns: 2, everySeconds: .infinity, advertPerChain: 2)
+        for seed in 200...260 {
+            var (i, r) = try runSchedule(seed: UInt64(seed), initiatorPQ: true, responderPQ: true, toggles: false, policy: fast)
+            for k in 0..<3 {
+                XCTAssertEqual(try dec(try enc("fi\(k)", &i, policy: fast), &r), "fi\(k)", "semente \(seed)")
+                XCTAssertEqual(try dec(try enc("fr\(k)", &r, policy: fast), &i), "fr\(k)", "semente \(seed)")
+            }
+            XCTAssertEqual(DoubleRatchet.postQuantumStatus(i), .established, "semente \(seed)")
+            XCTAssertGreaterThan(DoubleRatchet.postQuantumMixCount(i), 4, "semente \(seed): quase não renovou")
+            XCTAssertLessThanOrEqual(abs(DoubleRatchet.postQuantumMixCount(i) - DoubleRatchet.postQuantumMixCount(r)), 1,
+                                     "semente \(seed): os dois lados contam as mesmas misturas (±1: a que está no ar)")
+        }
+        for seed in 300...330 {                                 // e com o freio ligando e desligando
+            _ = try runSchedule(seed: UInt64(seed), initiatorPQ: true, responderPQ: true, toggles: true, policy: fast)
         }
     }
 

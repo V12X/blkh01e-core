@@ -18,13 +18,17 @@ final class RatchetLegacy180Tests: XCTestCase {
     private enum Side {
         case new(RatchetState)
         case old(Legacy180RatchetState)
+        /// Cadência da renovação do lado novo. `.never` onde o teste confere tamanho em regime.
+        nonisolated(unsafe) static var policy = RenewalPolicy.never
 
         var isOld: Bool { if case .old = self { return true }; return false }
         var newState: RatchetState? { if case .new(let s) = self { return s }; return nil }
 
         mutating func enc(_ text: String) throws -> String {
             switch self {
-            case .new(var s): let b = try DoubleRatchet.encrypt(Data(text.utf8), state: &s); self = .new(s); return b
+            case .new(var s):
+                let b = try DoubleRatchet.encrypt(Data(text.utf8), state: &s, maxTokenChars: DoubleRatchet.maxTokenChars, policy: Self.policy)
+                self = .new(s); return b
             case .old(var s): let b = try Legacy180DoubleRatchet.encrypt(Data(text.utf8), state: &s); self = .old(s); return b
             }
         }
@@ -162,7 +166,19 @@ final class RatchetLegacy180Tests: XCTestCase {
     /// antigo atualizando num passo sorteado. Toda mensagem entregue abre; enquanto o destinatário
     /// for antigo, nada do que chega a ele é v2; quando os dois são novos, a conversa eleva.
     func testRandomSchedules_withRealOldPeer_andMidConversationUpgrade() throws {
-        for seed in 1...90 {
+        try randomSchedules(seeds: 1...90, policy: .never)
+    }
+
+    /// As mesmas agendas com a renovação agressiva do lado novo: enquanto o par é 1.8.0 nada muda
+    /// para ele; depois que os dois atualizam, a conversa eleva e segue renovando.
+    func testRandomSchedules_withRealOldPeer_andAggressiveRenewalAfterUpgrade() throws {
+        try randomSchedules(seeds: 400...460, policy: RenewalPolicy(everyTurns: 2, everySeconds: .infinity, advertPerChain: 2))
+    }
+
+    private func randomSchedules(seeds: ClosedRange<Int>, policy: RenewalPolicy) throws {
+        Side.policy = policy
+        defer { Side.policy = .never }
+        for seed in seeds {
             var rng = RNG(s: UInt64(seed) &* 7919)
             let arrangement = seed % 3
             var (i, r) = try makePair(initiatorOld: arrangement != 1, responderOld: arrangement != 0)
@@ -198,7 +214,7 @@ final class RatchetLegacy180Tests: XCTestCase {
             }
             XCTAssertEqual(DoubleRatchet.postQuantumStatus(i.newState!), .established, "semente \(seed)")
             XCTAssertEqual(DoubleRatchet.postQuantumStatus(r.newState!), .established, "semente \(seed)")
-            XCTAssertEqual(wireBytes(try i.enc("x")), 329, "semente \(seed)")
+            if policy == .never { XCTAssertEqual(wireBytes(try i.enc("x")), 329, "semente \(seed)") }
         }
     }
 }

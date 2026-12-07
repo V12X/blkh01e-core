@@ -22,7 +22,12 @@ Resumo do formato:
   AAD     = header inteiro
   claro   = u32BE(len) || mensagem || [registros de extensão] || zeros
             tamanho = teto256(4 + len) + teto256(len(extensão))
-  registro de extensão = 0xB1 | tipo | u16BE(tamanho) | valor ;  tipo 0x01 = pública X-Wing (1216)
+  registro de extensão = 0xB1 | tipo | u16BE(tamanho) | valor
+            tipo 0x01 = pública X-Wing INICIAL (1216)
+            tipo 0x02 = pública X-Wing de RENOVAÇÃO: época u32BE || pública (1216)     [1.10.0]
+  renovação = o mesmo passo de raiz elevado, repetido: quem recebeu a elevação inicial anuncia de
+            tempos em tempos uma chave NOVA (0x02); o par encapsula ao abrir a próxima cadeia dele;
+            a semente é apagada ao decapsular; anúncio de época já usada é ignorado.
   SK      = HKDF(ikm=X25519(idA,idB), salt="BLKH01E/ratchet-sk-v1", info=pkMenor||pkMaior, 32)
   raiz    = HKDF(ikm=DH,        salt=RK, info="BLKH01E/ratchet-rk-v1",    64) → RK'(32) || CK(32)
   raiz PQ = HKDF(ikm=DH || ss,  salt=RK, info="BLKH01E/ratchet-rk-pq-v1", 64)
@@ -112,7 +117,7 @@ MAGIC = b"BHR1"
 SK_SALT = b"BLKH01E/ratchet-sk-v1"
 RK_INFO = b"BLKH01E/ratchet-rk-v1"
 RK_INFO_PQ = b"BLKH01E/ratchet-rk-pq-v1"
-EXT_MARK, EXT_PQ_KEY = 0xB1, 0x01
+EXT_MARK, EXT_PQ_KEY, EXT_PQ_RENEW = 0xB1, 0x01, 0x02
 MAX_SKIP = 100
 
 
@@ -172,7 +177,7 @@ class Undecryptable(Exception):
 class Ratchet:
     """Sessão de um lado. `pq=False` é o cliente clássico (nunca anuncia, nunca eleva)."""
 
-    def __init__(self, id_sk, id_pk, peer_pk, pq=True, pq_seed=None, peer_pq_pk=None, dh_sk=None):
+    def __init__(self, id_sk, id_pk, peer_pk, pq=True, pq_seed=None, peer_pq_pk=None, dh_sk=None, renew_every=None):
         shared = x_dh(id_sk, peer_pk)
         lo, hi = sorted([id_pk, peer_pk])
         sk = hkdf(shared, SK_SALT, lo + hi, 32)
@@ -181,6 +186,15 @@ class Ratchet:
         self.sent = self.recv = False        # elevamos / o par elevou
         self.paired = pq and pq_seed is not None and peer_pq_pk is not None
         self.bad_advert = False              # teste: anunciar 1216 bytes que NÃO são uma chave válida
+        # Renovação. `renew_every` = cadeias de envio sem mistura até anunciar chave nova (None = nunca;
+        # a cadência é política de quem envia, não do fio). Quem encapsulou por último espera metade.
+        self.renew_every = renew_every
+        self.epoch = 0                       # época da nossa chave atual
+        self.peer_epoch = 0                  # época da chave pendente do par
+        self.peer_used = 0                   # maior época do par já usada
+        self.turns = 0                       # cadeias de envio desde a última mistura
+        self.last_encap = False
+        self.mixes = 0
         self.skipped = {}
         self.ns = self.nr = self.pn = 0
         self.ckr = None
@@ -192,6 +206,7 @@ class Ratchet:
                 ss, self.ct = xwing_encapsulate(peer_pq_pk)
                 self.rk, self.cks = kdf_rk(sk, dh_out, ss)
                 self.sent, self.peer_pq = True, None
+                self.last_encap, self.mixes = True, 1
             else:
                 self.rk, self.cks = kdf_rk(sk, dh_out)
         else:                                # respondedor
@@ -207,6 +222,16 @@ class Ratchet:
                 self.seed = os.urandom(32)
             pk = b"\xff" * XWING_PK if self.bad_advert else xwing_public_key(self.seed)
             ext = bytes([EXT_MARK, EXT_PQ_KEY]) + struct.pack(">H", len(pk)) + pk
+        elif self.pq and self.recv:
+            # renovação: chave nova no começo de uma cadeia, quando está na hora
+            if self.seed is None and self.ns == 0 and self.renew_every is not None:
+                due = max(self.renew_every // 2, 1) if self.last_encap else self.renew_every
+                if self.turns >= due:
+                    self.seed = os.urandom(32)
+                    self.epoch += 1
+            if self.seed is not None and self.ns < 2:
+                val = struct.pack(">I", self.epoch) + xwing_public_key(self.seed)
+                ext = bytes([EXT_MARK, EXT_PQ_RENEW]) + struct.pack(">H", len(val)) + val
         ver = 1 if self.ct is None else 2
         header = MAGIC + bytes([ver]) + x_pub(self.dhs) + struct.pack(">II", self.pn, self.ns) + (self.ct or b"")
         nonce = os.urandom(12)
@@ -237,7 +262,11 @@ class Ratchet:
             return
         for typ, val in ext_records(ext):
             if typ == EXT_PQ_KEY and len(val) == XWING_PK and not self.sent:
-                self.peer_pq = val
+                self.peer_pq, self.peer_epoch = val, 0
+            elif typ == EXT_PQ_RENEW and len(val) == 4 + XWING_PK and self.sent:
+                (epoch,) = struct.unpack(">I", val[:4])
+                if epoch > self.peer_used and epoch >= self.peer_epoch:      # época já usada: ignora
+                    self.peer_pq, self.peer_epoch = val[4:], epoch
 
     def decrypt(self, block: str) -> bytes:
         p = unb64u(block.split(".")[2])
@@ -262,11 +291,12 @@ class Ratchet:
                 self.pn, self.ns, self.nr, self.dhr = self.ns, 0, 0, dh_pub
                 dh_out = x_dh(self.dhs, dh_pub)
                 if ct is not None:                                   # metade de recepção, elevada
-                    if self.recv or self.seed is None:
+                    if self.seed is None:                            # só abre com chave nossa pendente
                         raise Undecryptable()
                     ss = xwing_decapsulate(ct, self.seed)
                     self.rk, self.ckr = kdf_rk(self.rk, dh_out, ss)
                     self.recv, self.seed = True, None
+                    self.turns, self.last_encap, self.mixes = 0, False, self.mixes + 1
                 else:
                     self.rk, self.ckr = kdf_rk(self.rk, dh_out)
             self._skip(n)
@@ -281,10 +311,14 @@ class Ratchet:
                 self.dhs = os.urandom(32)
                 dh_out = x_dh(self.dhs, self.dhr)
                 self.ct = None
-                if self.pq and not self.sent and self.peer_pq is not None:
+                if self.sent or self.recv:
+                    self.turns += 1
+                if self.pq and self.peer_pq is not None and (not self.sent or self.peer_epoch > self.peer_used):
                     ss, self.ct = xwing_encapsulate(self.peer_pq)
                     self.rk, self.cks = kdf_rk(self.rk, dh_out, ss)
+                    self.peer_used = self.peer_epoch if self.sent else 0
                     self.sent, self.peer_pq = True, None
+                    self.turns, self.last_encap, self.mixes = 0, True, self.mixes + 1
                 else:
                     self.rk, self.cks = kdf_rk(self.rk, dh_out)
             return pt
@@ -327,6 +361,13 @@ def selftest():
     i, r = py_pair(pq_r=False)
     assert r.decrypt(i.encrypt(b"a")) == b"a" and i.decrypt(r.encrypt(b"b")) == b"b"
     print("  ratchet Python↔Python: elevação e par clássico OK")
+    i, r = py_pair()
+    i.renew_every = r.renew_every = 2
+    for k in range(20):
+        assert r.decrypt(i.encrypt(b"x%d" % k)) == b"x%d" % k
+        assert i.decrypt(r.encrypt(b"y%d" % k)) == b"y%d" % k
+    assert i.mixes > 6 and abs(i.mixes - r.mixes) <= 1 and i.epoch > 1 and r.epoch > 1, (i.mixes, r.mixes)
+    print(f"  ratchet Python↔Python: renovação OK ({i.mixes} misturas em 20 idas e voltas)")
 
 
 class Swift:
@@ -384,7 +425,52 @@ def interop(rcli):
                 py = i if python_initiates else r
                 assert py.sent and py.recv and py.seed is None
     hostile_advert(rcli)
+    renewal_interop(rcli)
     print(f"  Python↔Swift: {total} mensagens, 8 sementes x 2 papéis, com elevação nos dois sentidos")
+
+
+def renewal_interop(rcli):
+    """RENOVAÇÃO entre as duas implementações, com rajadas fora de ordem, em duas fases:
+      A) o Python renova a cada 3 cadeias → ele anuncia, o Swift encapsula (muitas vezes). Como
+         toda mistura zera o relógio dos dois lados, o Swift não precisa anunciar nada aqui;
+      B) o Python para de renovar → a cadência padrão do Swift (10 cadeias para quem encapsulou
+         por último) vence, o Swift anuncia e é o Python quem encapsula.
+    Assim os dois papéis da renovação são exercitados pelas duas implementações."""
+    total = 0
+    for python_initiates in (True, False):
+        rng = random.Random(7 if python_initiates else 8)
+        with tempfile.TemporaryDirectory() as d:
+            while True:
+                (ask, apk), (bsk, bpk) = gen_identity(), gen_identity()
+                if apk > bpk:
+                    break
+            if python_initiates:
+                py = i = Ratchet(ask, apk, bpk, renew_every=3)
+                r = Swift(rcli, f"{d}/r.json", bsk, bpk, apk)
+            else:
+                i = Swift(rcli, f"{d}/i.json", ask, apk, bpk)
+                py = r = Ratchet(bsk, bpk, apk, renew_every=3)
+            v2_from_swift = 0
+            for k in range(60):
+                if k == 30:                                         # fase B
+                    epoch_a, py.renew_every = py.epoch, None
+                for s, t, who in ((i, r, "i"), (r, i, "r")):
+                    burst = []
+                    for j in range(rng.randint(1, 2)):
+                        text = f"n{who}{k}.{j}".encode()
+                        block = s.encrypt(text)
+                        burst.append((text, block))
+                        if s is not py and block.startswith("BLKH01E.2.") and j == 0:
+                            v2_from_swift += 1
+                    rng.shuffle(burst)
+                    for text, block in burst:
+                        assert t.decrypt(block) == text, (python_initiates, k, text)
+                        total += 1
+            assert epoch_a >= 4, f"fase A: o Python quase não renovou (época {epoch_a})"
+            assert v2_from_swift >= 4, f"o Swift quase não encapsulou para as chaves novas do Python ({v2_from_swift})"
+            assert py.peer_used >= 1, "fase B: o Swift nunca anunciou uma chave de renovação que o Python usasse"
+            assert py.mixes >= 8, py.mixes
+    print(f"  renovação Python↔Swift: {total} mensagens; chaves novas anunciadas e usadas nos dois sentidos, pelos dois lados")
 
 
 def hostile_advert(rcli):

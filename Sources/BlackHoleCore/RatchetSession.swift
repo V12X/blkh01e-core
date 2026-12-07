@@ -38,6 +38,34 @@ public struct RatchetState: Codable, Equatable {
     var pqRecvChain: Bool? = nil  // a cadeia de recepção atual deriva de raiz com segredo do KEM
     var pqAdvFrom: UInt32? = nil  // índice a partir do qual anunciamos nossa chave na cadeia de envio atual
     var pqDormant: Bool? = nil    // o par respondeu a um anúncio completo sem elevar: paramos de anunciar
+
+    // ---- Renovação (1.10.0): a troca de chave pós-quântica se REPETE ao longo da conversa. ----
+    var pqEpoch: UInt32? = nil      // época da NOSSA chave atual (0/nil = a inicial; 1, 2… = renovações)
+    var pqPeerEpoch: UInt32? = nil  // época da chave do par que está em `pqPeerPub` (nil = a inicial)
+    var pqPeerUsed: UInt32? = nil   // maior época do par para a qual já encapsulamos
+    var pqTurns: UInt32? = nil      // cadeias de envio nossas desde a última mistura (em qualquer direção)
+    var pqLastEncap: Bool? = nil    // na última mistura, fomos nós que encapsulamos
+    var pqMixedAt: Double? = nil    // quando foi a última mistura (segundos desde 1970)
+    var pqMixes: UInt32? = nil      // quantos segredos do KEM já entraram na raiz
+}
+
+/// Cadência da renovação pós-quântica. Interna: o app usa `.standard`; a suíte usa cadências
+/// agressivas para exercitar a máquina de estados e `.never` onde quer tamanho previsível.
+struct RenewalPolicy: Equatable {
+    /// Renova depois de tantas cadeias de envio nossas sem mistura nova…
+    var everyTurns: UInt32
+    /// …ou de tanto tempo, o que vier primeiro (conferido ao abrir uma cadeia de envio).
+    var everySeconds: Double
+    /// Quantas mensagens do começo da cadeia levam a chave nova. Menos que no anúncio inicial: se
+    /// nenhuma chegar, a renovação só atrasa uma cadeia.
+    var advertPerChain: UInt32
+
+    /// Quem encapsulou por último espera METADE do intervalo para anunciar a sua vez; quem
+    /// decapsulou espera o intervalo inteiro. Com isso as misturas se alternam entre as duas
+    /// direções e ficam espaçadas, em vez de os dois lados renovarem juntos. Na prática: uma
+    /// mistura nova a cada ~10 idas e voltas, ou a cada ~12 h de conversa viva.
+    static let standard = RenewalPolicy(everyTurns: 20, everySeconds: 86_400, advertPerChain: 2)
+    static let never = RenewalPolicy(everyTurns: .max, everySeconds: .infinity, advertPerChain: 2)
 }
 
 /// Onde a conversa está em relação a "colher agora, decifrar depois".
@@ -81,7 +109,8 @@ public struct SkippedKey: Codable, Equatable {
 /// ============ EXTENSÃO v1 (compatível) — ÁREA DE EXTENSÃO NO PADDING ============
 /// Depois do `claro`, antes dos zeros, o remetente PODE pôr registros TLV:
 ///   registro = 0xB1 | tipo(1) | tamanho(u16 BE) | valor
-///   tipo 0x01 = pública X-Wing desta conversa (1216 bytes)
+///   tipo 0x01 = pública X-Wing INICIAL desta conversa (1216 bytes)
+///   tipo 0x02 = pública X-Wing de RENOVAÇÃO: época(u32 BE) | pública(1216)   [desde a 1.10.0]
 /// Fica DENTRO do AEAD (cifrada e autenticada pelo canal que já existe; nada novo em claro).
 /// Todo decodificador v1 publicado lê só `tamanhoReal` bytes e ignora o resto, então um cliente
 /// antigo decifra a mensagem normalmente e nem vê o registro. Tipo desconhecido é pulado.
@@ -95,9 +124,22 @@ public struct SkippedKey: Codable, Equatable {
 ///   passo de raiz clássico : (RK', CK) = HKDF(salt=RK, ikm=DH,        info="BLKH01E/ratchet-rk-v1")
 ///   passo de raiz elevado  : (RK', CK) = HKDF(salt=RK, ikm=DH ‖ ss,   info="BLKH01E/ratchet-rk-pq-v1")
 /// O `ct` repete em cada mensagem da cadeia porque qualquer uma pode chegar primeiro. v2 só é
-/// enviado a quem anunciou chave (logo, a quem sabe ler v2). Uma elevação por direção; depois da
-/// primeira, toda cadeia seguinte — nas duas direções — herda o segredo pela raiz.
-/// ===========================================================================
+/// enviado a quem anunciou chave (logo, a quem sabe ler v2). Depois da primeira mistura, toda
+/// cadeia seguinte — nas duas direções — herda o segredo pela raiz.
+///
+/// ==================== RENOVAÇÃO (1.10.0) — MESMO FIO, REPETIDO ====================
+/// Uma mistura só protege contra quem GRAVOU o tráfego. Contra quem ROUBA o estado da conversa e
+/// tem um computador quântico, a conversa só se cura se um segredo do KEM NOVO entrar na raiz —
+/// o DH novo de cada resposta não basta, porque esse adversário quebra DH. Então a troca se repete:
+///   1. de tempos em tempos (ver `RenewalPolicy`) um lado gera um par X-Wing NOVO e anuncia a
+///      pública num registro de tipo 0x02, com o número da época, no começo de uma cadeia de envio;
+///   2. o par encapsula para ela ao abrir a próxima cadeia dele — cabeçalho v2 e passo de raiz
+///      elevado, exatamente como na primeira vez;
+///   3. a semente é apagada ao decapsular. A época impede reuso: anúncio atrasado de uma chave já
+///      usada (cuja semente não existe mais) é ignorado.
+/// Nada muda no cabeçalho nem no KDF. Um par na 1.9.0 ignora o registro 0x02 (tipo desconhecido é
+/// pulado) e nunca anuncia um: com ele a conversa fica na mistura inicial, sem quebrar.
+/// ===================================================================================
 public enum DoubleRatchet {
     private static let magic = Data("BHR1".utf8)
     private static let version1: UInt8 = 1
@@ -105,7 +147,8 @@ public enum DoubleRatchet {
     private static let headerLen = 4 + 1 + 32 + 4 + 4       // 45
     private static let headerLenV2 = headerLen + XWing.ciphertextLength   // 1165
     private static let extMarker: UInt8 = 0xB1              // abre um registro da área de extensão
-    private static let extPQKey: UInt8 = 0x01               // tipo: pública X-Wing da conversa
+    private static let extPQKey: UInt8 = 0x01               // tipo: pública X-Wing inicial da conversa
+    private static let extPQRenew: UInt8 = 0x02             // tipo: época(4) | pública X-Wing de renovação
     private static let sealedMin = 12 + 16                  // nonce(12) || ct || tag(16)
     private static let padBlock = 256
     private static let maxSkip = 100                        // teto de mensagens fora de ordem (escopo A)
@@ -178,6 +221,9 @@ public enum DoubleRatchet {
                 (st.rootKey, st.sendCK) = kdfRKPQ(rk: sk, dhOut: dhOut, ss: enc.sharedSecret)
                 st.pqCt = enc.ciphertext
                 st.pqSent = true
+                st.pqPeerUsed = 0
+                st.pqMixes = 1
+                st.pqLastEncap = true
             } else {
                 (st.rootKey, st.sendCK) = kdfRK(rk: sk, dhOut: dhOut)
             }
@@ -206,6 +252,18 @@ public enum DoubleRatchet {
         return state.pqRecvChain == true ? .established : .outbound
     }
 
+    /// Quantos segredos do KEM já entraram na raiz desta conversa: 0 = clássica; 1 ou 2 = a elevação
+    /// inicial; daí para cima, renovações. É o que a interface usa para dizer "renovada N vezes".
+    public static func postQuantumMixCount(_ state: RatchetState) -> Int {
+        if let n = state.pqMixes { return Int(n) }
+        return (state.pqSent == true ? 1 : 0) + (state.pqRecv == true ? 1 : 0)      // estado gravado pela 1.9.0
+    }
+
+    /// Quando foi a última mistura (nil = nunca, ou estado da 1.9.0, que não registrava).
+    public static func postQuantumLastMix(_ state: RatchetState) -> Date? {
+        state.pqMixedAt.map { Date(timeIntervalSince1970: $0) }
+    }
+
     /// Liga/desliga o caminho pós-quântico desta sessão. Desligar NÃO desfaz uma elevação já feita
     /// (o segredo já está na raiz, e a cadeia de elevação em curso segue em v2): só impede anunciar
     /// chave e iniciar elevação nova. Religar volta a anunciar.
@@ -226,10 +284,22 @@ public enum DoubleRatchet {
         try encrypt(plaintext, state: &state, maxTokenChars: maxTokenChars)
     }
 
+    /// A renovação está na hora? Quem encapsulou por último espera metade (ver `RenewalPolicy`).
+    private static func renewalDue(_ st: RatchetState, _ policy: RenewalPolicy, now: Date) -> Bool {
+        let half = st.pqLastEncap == true
+        let turns = half ? policy.everyTurns / 2 : policy.everyTurns
+        if (st.pqTurns ?? 0) >= max(turns, 1) { return true }
+        if let at = st.pqMixedAt, policy.everySeconds.isFinite {
+            return now.timeIntervalSince1970 - at >= (half ? policy.everySeconds / 2 : policy.everySeconds)
+        }
+        return false
+    }
+
     /// `encrypt` com o teto do bloco escolhido por quem chama. Interno: a API pública envia sempre
     /// dentro do teto que todo leitor aceita. É por aqui que a suíte prova que o leitor novo abre
     /// blocos maiores — e por onde um dia o envio maior entra, para pares já atualizados.
-    static func encrypt(_ plaintext: Data, state: inout RatchetState, maxTokenChars: Int) throws -> String {
+    static func encrypt(_ plaintext: Data, state: inout RatchetState, maxTokenChars: Int,
+                        policy: RenewalPolicy = .standard, now: Date = Date()) throws -> String {
         var st = state
         guard let cks = st.sendCK else { throw RatchetError.notReady }
         let (mk, nextCK) = kdfCK(cks)
@@ -238,20 +308,36 @@ public enum DoubleRatchet {
             throw RatchetError.tooLarge
         }
 
+        // RENOVAÇÃO: com a elevação inicial do par já recebida e nenhuma chave nossa pendente, ao
+        // abrir uma cadeia de envio conferimos se está na hora de uma chave nova. Só no começo da
+        // cadeia: assim a chave vai nas primeiras mensagens e a resposta do par já pode usá-la.
+        let initial = st.pqRecv != true
+        if pqEnabled(st), !initial, st.pqSeed == nil, st.pqDormant != true, st.sendN == 0,
+           renewalDue(st, policy, now: now), let seed = try? XWing.generateSeed() {
+            st.pqSeed = seed
+            st.pqEpoch = (st.pqEpoch ?? 0) &+ 1
+        }
+        let cap = initial ? advertPerChain : policy.advertPerChain
+        let recordBytes = 4 + (initial ? 0 : 4) + XWing.publicKeyLength
+
         // Anúncio: enquanto o par não tiver elevado na direção dele, nossa pública X-Wing vai na
         // área de extensão (dentro do AEAD) das PRIMEIRAS mensagens de cada cadeia de envio. A
         // semente nasce aqui, sob demanda, e é desta conversa. Mensagem que só cabe sem o anúncio
         // vai sem ele: o anúncio nunca custa uma entrega.
         var ext = Data()
-        if pqEnabled(st), st.pqRecv != true, st.pqDormant != true, st.sendN < advertPerChain,
-           armoredChars(headerBytes: headerBytes, plaintext: plaintext.count,
-                        ext: 4 + XWing.publicKeyLength) <= maxTokenChars {
-            if st.pqSeed == nil { st.pqSeed = try? XWing.generateSeed() }
+        if pqEnabled(st), initial || st.pqSeed != nil, st.pqDormant != true, st.sendN < cap,
+           armoredChars(headerBytes: headerBytes, plaintext: plaintext.count, ext: recordBytes) <= maxTokenChars {
+            if initial, st.pqSeed == nil { st.pqSeed = try? XWing.generateSeed() }
             if let seed = st.pqSeed, let pk = try? XWing.publicKey(seed: seed) {
-                ext = extRecord(type: extPQKey, value: pk)
+                if initial {
+                    ext = extRecord(type: extPQKey, value: pk)
+                } else {
+                    var v = Data(); appendU32(&v, st.pqEpoch ?? 1); v.append(pk)
+                    ext = extRecord(type: extPQRenew, value: v)
+                }
                 if st.pqAdvFrom == nil { st.pqAdvFrom = st.sendN }
             }
-        } else if st.sendN < advertPerChain {
+        } else if st.sendN < cap {
             st.pqAdvFrom = nil           // esta mensagem foi sem anúncio: a cadeia não está "toda anunciada"
         }
 
@@ -270,6 +356,15 @@ public enum DoubleRatchet {
     /// bloco forjado/corrompido não dessincroniza a sessão. Lida com fora de ordem (chaves puladas)
     /// e com o passo DH-ratchet quando uma pública de ratchet nova aparece.
     public static func decrypt(_ armored: String, state: inout RatchetState) throws -> Data {
+        try decrypt(armored, state: &state, policy: .standard, now: Date(), forcedDH: nil)
+    }
+
+    /// `decrypt` com relógio e cadência escolhidos. `forcedDH` existe só para a suíte modelar o
+    /// adversário que quebra DH: uma cópia roubada do estado que recebe, a cada passo, o par de
+    /// ratchet que a vítima gerou — tudo o que um computador quântico entregaria — e mesmo assim
+    /// tem de perder a conversa na renovação seguinte.
+    static func decrypt(_ armored: String, state: inout RatchetState, policy: RenewalPolicy = .standard,
+                        now: Date = Date(), forcedDH: (priv: Data, pub: Data)? = nil) throws -> Data {
         let msg = try parse(armored)
         var st = state
 
@@ -289,7 +384,7 @@ public enum DoubleRatchet {
         var newChain = false
         if st.dhRemote == nil || msg.dhPub != st.dhRemote! {
             try skipMessageKeys(&st, until: msg.pn)
-            try recvStep(&st, newRemote: msg.dhPub, ct: msg.ct)
+            try recvStep(&st, newRemote: msg.dhPub, ct: msg.ct, policy: policy, now: now)
             newChain = true
         }
         // 3) Pula até o índice desta mensagem na cadeia (guardando as chaves puladas).
@@ -303,7 +398,7 @@ public enum DoubleRatchet {
         // 5) A mensagem é autêntica: só agora lemos a chave que o par anunciou nela e fazemos a
         //    metade de ENVIO do passo DH — assim quem responde já eleva na PRIMEIRA resposta.
         absorb(opened.ext, into: &st)
-        if newChain { try sendStep(&st) }
+        if newChain { try sendStep(&st, now: now, forcedDH: forcedDH) }
         state = st
         return opened.plaintext
     }
@@ -339,13 +434,17 @@ public enum DoubleRatchet {
     /// Passo DH-ratchet, metade de RECEPÇÃO: gira a raiz com a pública nova do outro e deriva a
     /// cadeia de recepção nova. Se a mensagem trouxe texto cifrado do KEM (cabeçalho v2), o segredo
     /// decapsulado entra na raiz junto com o DH — é aqui que a direção do par vira pós-quântica.
-    private static func recvStep(_ st: inout RatchetState, newRemote: Data, ct: Data?) throws {
+    private static func recvStep(_ st: inout RatchetState, newRemote: Data, ct: Data?,
+                                 policy: RenewalPolicy, now: Date) throws {
         // O par abriu cadeia nova em resposta à nossa. Se TODA mensagem dela levou o anúncio (ele
         // começou na 1ª e a cadeia não passou do teto de anúncios) e mesmo assim ele não elevou, ele
         // não sabe (ou não quer) elevar: paramos de anunciar. Um anúncio dele reativa (ver `absorb`).
         // Cadeia mais longa que o teto não permite concluir nada — ele pode ter lido só uma das
         // mensagens sem anúncio — então seguimos anunciando na próxima.
-        if pqEnabled(st), st.pqRecv != true, ct == nil, st.pqAdvFrom == 0, st.sendN <= advertPerChain {
+        // Vale igual para a renovação: par na 1.9.0 ignora a chave nova, e paramos de mandá-la.
+        let renewing = st.pqRecv == true && st.pqSeed != nil
+        if pqEnabled(st), st.pqRecv != true || renewing, ct == nil, st.pqAdvFrom == 0,
+           st.sendN <= (renewing ? policy.advertPerChain : advertPerChain) {
             st.pqDormant = true
         }
 
@@ -355,11 +454,15 @@ public enum DoubleRatchet {
         st.dhRemote = newRemote
         let dhOut = try dh(st.dhSelfPriv, newRemote)
         if let ct {
-            guard st.pqRecv != true, let seed = st.pqSeed,
+            // Só existe semente pendente se anunciamos uma chave que ainda não foi usada; texto
+            // cifrado que chega sem isso (chave já gasta, par confuso) simplesmente não abre.
+            guard let seed = st.pqSeed,
                   let ss = try? XWing.decapsulate(ct, seed: seed) else { throw RatchetError.undecryptable }
             (st.rootKey, st.recvCK) = kdfRKPQ(rk: st.rootKey, dhOut: dhOut, ss: ss)
+            noteMix(&st, weEncapsulated: false, now: now)
             st.pqRecv = true
             st.pqSeed = nil              // usada uma vez e apagada: forward secrecy também contra quântico
+            st.pqDormant = nil           // quem encapsulou sabe renovar
         } else {
             (st.rootKey, st.recvCK) = kdfRK(rk: st.rootKey, dhOut: dhOut)
         }
@@ -370,32 +473,61 @@ public enum DoubleRatchet {
     /// nova. Se já conhecemos a chave X-Wing do par e ainda não elevamos, encapsulamos para ela e o
     /// segredo entra na raiz; o texto cifrado viaja no cabeçalho v2 de toda mensagem desta cadeia.
     /// É o que dá recuperação pós-comprometimento.
-    private static func sendStep(_ st: inout RatchetState) throws {
+    private static func sendStep(_ st: inout RatchetState, now: Date, forcedDH: (priv: Data, pub: Data)?) throws {
         guard let remote = st.dhRemote else { throw RatchetError.malformed }
-        let (priv, pub) = generateDH()
+        let (priv, pub) = forcedDH ?? generateDH()
         st.dhSelfPriv = priv
         st.dhSelfPub = pub
         let dhOut = try dh(priv, remote)
         st.pqCt = nil                    // a cadeia de elevação anterior (se era) já foi recebida
         st.pqAdvFrom = nil
-        if pqEnabled(st), st.pqSent != true, let peerPQ = st.pqPeerPub {
+        if st.pqSent == true || st.pqRecv == true { st.pqTurns = (st.pqTurns ?? 0) &+ 1 }
+        // Encapsula para a chave pendente do par: a inicial (se ainda não elevamos) ou uma de
+        // renovação cuja época ainda não usamos.
+        if pqEnabled(st), let peerPQ = st.pqPeerPub,
+           st.pqSent != true || (st.pqPeerEpoch ?? 0) > (st.pqPeerUsed ?? 0) {
+            let epoch = st.pqSent == true ? (st.pqPeerEpoch ?? 0) : 0
             st.pqPeerPub = nil           // serve uma vez; se a chave for inválida, o par anuncia de novo
+            st.pqPeerEpoch = nil
             if let enc = try? encapsulate(to: peerPQ) {
                 (st.rootKey, st.sendCK) = kdfRKPQ(rk: st.rootKey, dhOut: dhOut, ss: enc.sharedSecret)
                 st.pqCt = enc.ciphertext
+                noteMix(&st, weEncapsulated: true, now: now)
                 st.pqSent = true
+                st.pqPeerUsed = epoch
                 return
             }
         }
         (st.rootKey, st.sendCK) = kdfRK(rk: st.rootKey, dhOut: dhOut)
     }
 
-    /// Lê a área de extensão de uma mensagem JÁ autenticada. Hoje: a pública X-Wing do par.
+    /// Um segredo do KEM está entrando na raiz: conta e zera o relógio da renovação. Chamado ANTES
+    /// de marcar `pqSent`/`pqRecv`, para o contador de um estado vindo da 1.9.0 (que não o tinha)
+    /// sair certo das marcas.
+    private static func noteMix(_ st: inout RatchetState, weEncapsulated: Bool, now: Date) {
+        st.pqMixes = UInt32(postQuantumMixCount(st)) &+ 1
+        st.pqTurns = 0
+        st.pqLastEncap = weEncapsulated ? true : nil
+        st.pqMixedAt = now.timeIntervalSince1970
+    }
+
+    /// Lê a área de extensão de uma mensagem JÁ autenticada: a chave X-Wing que o par anunciou,
+    /// inicial (0x01) ou de renovação (0x02, com época).
     private static func absorb(_ ext: Data, into st: inout RatchetState) {
         guard pqEnabled(st), !ext.isEmpty else { return }
-        for rec in extRecords(ext) where rec.type == extPQKey && rec.value.count == XWing.publicKeyLength {
-            st.pqDormant = nil                               // o par sabe elevar: voltamos a anunciar
-            if st.pqSent != true { st.pqPeerPub = rec.value }
+        for rec in extRecords(ext) {
+            if rec.type == extPQKey, rec.value.count == XWing.publicKeyLength {
+                st.pqDormant = nil                           // o par sabe elevar: voltamos a anunciar
+                if st.pqSent != true { st.pqPeerPub = rec.value; st.pqPeerEpoch = nil }
+            } else if rec.type == extPQRenew, rec.value.count == 4 + XWing.publicKeyLength {
+                st.pqDormant = nil                           // o par sabe renovar
+                let epoch = readU32(rec.value.subdata(in: 0..<4))
+                // Só depois da elevação inicial, e só época que ainda não usamos: anúncio atrasado
+                // de uma chave já gasta aponta para uma semente que o par já apagou.
+                guard st.pqSent == true, epoch > (st.pqPeerUsed ?? 0), epoch >= (st.pqPeerEpoch ?? 0) else { continue }
+                st.pqPeerPub = rec.value.subdata(in: 4..<rec.value.count)
+                st.pqPeerEpoch = epoch
+            }
         }
     }
 

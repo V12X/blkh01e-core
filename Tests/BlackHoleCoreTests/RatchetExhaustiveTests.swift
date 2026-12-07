@@ -33,7 +33,13 @@ final class RatchetExhaustiveTests: XCTestCase {
         var dups = 0, drops = 0
     }
 
-    private struct Limits { let depth: Int; let sendsPerSide: Int; let dups: Int; let drops: Int }
+    private struct Limits {
+        let depth: Int; let sendsPerSide: Int; let dups: Int; let drops: Int
+        /// Cadência da renovação nesta busca. `.never` fixa a elevação inicial e o tamanho em regime;
+        /// a agressiva faz chaves novas nascerem e serem usadas dentro das agendas curtas.
+        var policy: RenewalPolicy = .never
+    }
+    private var policy = RenewalPolicy.never
 
     private func root(pqI: Bool, pqR: Bool) throws -> Node {
         var (aSK, aPK) = SecureMessage.generateIdentity()
@@ -66,8 +72,8 @@ final class RatchetExhaustiveTests: XCTestCase {
         if fromI { old = try? Legacy180DoubleRatchet.encrypt(Data(text.utf8), state: &n.oi) }
         else { old = try? Legacy180DoubleRatchet.encrypt(Data(text.utf8), state: &n.or) }
         let new: String?
-        if fromI { new = try? DoubleRatchet.encrypt(Data(text.utf8), state: &n.ni) }
-        else { new = try? DoubleRatchet.encrypt(Data(text.utf8), state: &n.nr) }
+        if fromI { new = try? DoubleRatchet.encrypt(Data(text.utf8), state: &n.ni, maxTokenChars: DoubleRatchet.maxTokenChars, policy: policy) }
+        else { new = try? DoubleRatchet.encrypt(Data(text.utf8), state: &n.nr, maxTokenChars: DoubleRatchet.maxTokenChars, policy: policy) }
         guard (old == nil) == (new == nil) else {
             throw Violation(description: "poder enviar diverge do 1.8.0 (1.8.0=\(old != nil), novo=\(new != nil)) em [\(trail)]")
         }
@@ -83,8 +89,8 @@ final class RatchetExhaustiveTests: XCTestCase {
         else { oldOut = try? Legacy180DoubleRatchet.decrypt(m.old, state: &n.oi) }
         let before = m.toR ? n.nr : n.ni
         let newOut: Data?
-        if m.toR { newOut = try? DoubleRatchet.decrypt(m.new, state: &n.nr) }
-        else { newOut = try? DoubleRatchet.decrypt(m.new, state: &n.ni) }
+        if m.toR { newOut = try? DoubleRatchet.decrypt(m.new, state: &n.nr, policy: policy) }
+        else { newOut = try? DoubleRatchet.decrypt(m.new, state: &n.ni, policy: policy) }
         if let oldOut {
             guard newOut == oldOut, newOut == Data(m.text.utf8) else {
                 throw Violation(description: "1.8.0 entrega '\(m.text)' e o novo não (\(newOut.map { "\($0.count) B" } ?? "recusou")) em [\(trail)]")
@@ -116,13 +122,21 @@ final class RatchetExhaustiveTests: XCTestCase {
         n.pending = []
         for fromI in [true, false] {
             guard let m = try send(&n, fromI: fromI, trail: trail + " fim") else { throw Violation(description: "sem envio no fim em [\(trail)]") }
-            guard m.new.hasPrefix("BLKH01E.1."), wireBytes(m.new) == 329 else {
+            // Tamanho de volta ao normal só faz sentido sem renovação (com ela, sempre pode haver uma em curso).
+            guard policy != .never || (m.new.hasPrefix("BLKH01E.1.") && wireBytes(m.new) == 329) else {
                 throw Violation(description: "depois do fecho o bloco não voltou ao normal (\(m.new.prefix(10)), \(wireBytes(m.new)) B) em [\(trail)]")
             }
             try deliver(m, &n, trail: trail + " fim")
         }
-        guard n.ni.pqSeed == nil || !expectElevation, n.nr.pqSeed == nil || !expectElevation else {
-            throw Violation(description: "semente do KEM sobrou no estado depois do fecho em [\(trail)]")
+        if policy == .never {
+            guard n.ni.pqSeed == nil || !expectElevation, n.nr.pqSeed == nil || !expectElevation else {
+                throw Violation(description: "semente do KEM sobrou no estado depois do fecho em [\(trail)]")
+            }
+        } else if expectElevation {
+            // Com renovação: houve mais misturas que as 2 iniciais, e os dois lados concordam na conta.
+            // Diferença de 1 é legítima: quem encapsula conta ao ABRIR a cadeia; o outro, ao recebê-la.
+            let (a, b) = (DoubleRatchet.postQuantumMixCount(n.ni), DoubleRatchet.postQuantumMixCount(n.nr))
+            guard abs(a - b) <= 1, min(a, b) > 2 else { throw Violation(description: "misturas i=\(a) r=\(b) depois do fecho em [\(trail)]") }
         }
     }
 
@@ -165,6 +179,8 @@ final class RatchetExhaustiveTests: XCTestCase {
     }
 
     private func run(pqI: Bool, pqR: Bool, _ lim: Limits) throws -> Int {
+        policy = lim.policy
+        defer { policy = .never }
         var nodes = 0
         do {
             try explore(try root(pqI: pqI, pqR: pqR), lim, depth: lim.depth, expectElevation: pqI && pqR, trail: "", nodes: &nodes)
@@ -191,5 +207,15 @@ final class RatchetExhaustiveTests: XCTestCase {
         total += try run(pqI: false, pqR: true, lim)
         XCTAssertGreaterThan(total, 1_500, "a busca encolheu: \(total) estados")
         print("RatchetExhaustive (um lado clássico): \(total) estados")
+    }
+
+    /// A mesma busca com a renovação a CADA cadeia: dentro de agendas de poucos eventos nascem
+    /// chaves novas, anúncios se perdem, chegam atrasados e em dobro, e a troca se repete. O 1.8.0
+    /// continua de oráculo para a entrega; no fecho os dois lados têm de concordar nas misturas.
+    func testEveryShortSchedule_withRenewalOnEveryChain_matchesThe180Oracle() throws {
+        let every = RenewalPolicy(everyTurns: 1, everySeconds: .infinity, advertPerChain: 2)
+        let nodes = try run(pqI: true, pqR: true, Limits(depth: deep ? 9 : 7, sendsPerSide: 4, dups: 1, drops: 1, policy: every))
+        XCTAssertGreaterThan(nodes, 3_500, "a busca encolheu: \(nodes) estados")
+        print("RatchetExhaustive (renovação a cada cadeia): \(nodes) estados")
     }
 }

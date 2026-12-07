@@ -212,6 +212,31 @@ class Ratchet:
         else:                                # respondedor
             self.dhs, self.dhr, self.rk, self.cks = id_sk, None, sk, None
 
+    def to_swift_json(self) -> str:
+        """Este lado, no formato em que o núcleo Swift grava o estado (JSON do `RatchetState`).
+        Serve para congelar vetores no MEIO de uma conversa: o Swift abre o estado e decifra um
+        bloco escrito aqui, sem nunca ter participado do que veio antes."""
+        b = lambda x: base64.b64encode(x).decode()
+        d = {"rootKey": b(self.rk), "dhSelfPriv": b(self.dhs), "dhSelfPub": b(x_pub(self.dhs)),
+             "sendN": self.ns, "recvN": self.nr, "prevN": self.pn,
+             "skipped": [{"dhPub": b(k[0]), "n": k[1], "mk": b(mk)} for k, mk in self.skipped.items()]}
+        for key, val in (("dhRemote", self.dhr), ("sendCK", self.cks), ("recvCK", self.ckr),
+                         ("pqSeed", self.seed), ("pqPeerPub", self.peer_pq), ("pqCt", self.ct)):
+            if val is not None:
+                d[key] = b(val)
+        if self.sent:
+            d["pqSent"] = True
+        if self.recv:
+            d["pqRecv"] = True
+        if self.sent or self.recv:
+            d.update(pqRecvChain=True, pqTurns=self.turns, pqMixes=self.mixes, pqMixedAt=1_800_000_000,
+                     pqEpoch=self.epoch, pqPeerUsed=self.peer_used)
+            if self.peer_pq is not None:
+                d["pqPeerEpoch"] = self.peer_epoch
+            if self.last_encap:
+                d["pqLastEncap"] = True
+        return json.dumps(d, separators=(",", ":"))
+
     # --- enviar ---
     def encrypt(self, pt: bytes) -> str:
         assert self.cks is not None, "respondedor ainda não recebeu a 1ª mensagem"
@@ -517,6 +542,39 @@ def vectors():
     paired = Ratchet(i_sk, i_pk, r_pk, pq=True, pq_seed=i_seed, peer_pq_pk=xwing_public_key(r_seed),
                      dh_sk=fixed(b"dh paired"))
     out["v2"] = [paired.encrypt("ratchet v2 congelado, elevado desde a 1ª".encode()), paired.encrypt(b"segunda da cadeia elevada")]
+    # --- renovação (1.10.0): o Swift entra no MEIO da conversa, pelo estado exportado ---
+    def settled():
+        a, b = Ratchet(i_sk, i_pk, r_pk), Ratchet(r_sk, r_pk, i_pk)
+        for k in range(3):
+            assert b.decrypt(a.encrypt(b"i%d" % k)) == b"i%d" % k
+            assert a.decrypt(b.encrypt(b"r%d" % k)) == b"r%d" % k
+        assert a.sent and a.recv and b.sent and b.recv and a.seed is None and b.seed is None
+        return a, b
+    # (1) o iniciador anuncia uma chave de renovação (registro 0x02): o Swift, de respondedor, tem
+    #     de ler a época e a chave certas.
+    a, b = settled()
+    a.renew_every = 1
+    while True:
+        blk = a.encrypt("anúncio de renovação".encode())
+        if a.seed is not None:
+            break
+        assert b.decrypt(blk) is not None and a.decrypt(b.encrypt(b"segue")) == b"segue"
+    out["renewAdvert"] = {"state": b.to_swift_json(), "block": blk, "epoch": a.epoch,
+                          "pkSHA256": hashlib.sha256(xwing_public_key(a.seed)).hexdigest()}
+    assert b.decrypt(blk) == "anúncio de renovação".encode() and b.peer_epoch == a.epoch
+    # (2) o respondedor tem uma chave de renovação pendente e o iniciador encapsula para ela: o
+    #     Swift, de respondedor, tem de decapsular e abrir (passo de raiz elevado, de novo).
+    a, b = settled()
+    b.renew_every = 1
+    while b.seed is None:
+        assert b.decrypt(a.encrypt(b"vai")) == b"vai"
+        assert a.decrypt(b.encrypt(b"volta")) == b"volta"
+    assert a.ct is not None, "o iniciador tinha de ter encapsulado para a chave nova"
+    blk = a.encrypt("cadeia de renovação, elevada de novo".encode())
+    assert blk.startswith("BLKH01E.2.")
+    out["renewCt"] = {"state": b.to_swift_json(), "block": blk, "mixesBefore": b.mixes}
+    assert b.decrypt(blk) == "cadeia de renovação, elevada de novo".encode() and b.seed is None
+
     # confere aqui mesmo antes de entregar
     for key, kw in (("v1", dict(pq=False)), ("v1ext", dict(pq=True)),
                     ("v2", dict(pq=True, pq_seed=r_seed, peer_pq_pk=xwing_public_key(i_seed)))):

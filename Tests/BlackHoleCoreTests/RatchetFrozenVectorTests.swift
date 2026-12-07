@@ -73,6 +73,46 @@ final class RatchetFrozenVectorTests: XCTestCase {
         XCTAssertThrowsError(try text(Self.v2[0], &wrong)) { XCTAssertEqual($0 as? RatchetError, .undecryptable) }
     }
 
+    // MARK: - Renovação (1.10.0)
+
+    /// O Swift entra no MEIO de uma conversa: o estado abaixo foi exportado pelo verificador Python
+    /// (uma conversa Python↔Python já elevada) e o bloco foi escrito por ele. Fixa o que a 1.10.0
+    /// acrescentou ao fio: o registro 0x02 (`época u32 BE | pública`) e a cadeia de renovação
+    /// (cabeçalho v2 e `HKDF(DH ‖ ss)` de novo, com a chave NOVA). Sem isto, trocar o tipo do
+    /// registro, a ordem dos bytes da época ou a derivação nos dois lados ao mesmo tempo passava.
+    func testFrozenRenewalAdvert_recordType02_epochAndKey() throws {
+        try XCTSkipUnless(XWing.isAvailable, "X-Wing exige iOS 26 / macOS 26")
+        var r = try JSONDecoder().decode(RatchetState.self, from: Data(Self.renewAdvertState.utf8))
+        XCTAssertEqual(DoubleRatchet.postQuantumStatus(r), .established)
+        XCTAssertNil(r.pqPeerPub)
+        XCTAssertEqual(try text(Self.renewAdvertBlock, &r), "anúncio de renovação")
+        XCTAssertEqual(r.pqPeerEpoch, 1, "época lida do registro")
+        let pk = try XCTUnwrap(r.pqPeerPub, "a chave de renovação anunciada tinha de ficar pendente")
+        XCTAssertEqual(pk.count, XWing.publicKeyLength)
+        XCTAssertEqual(SHA256.hash(data: pk).map { String(format: "%02x", $0) }.joined(), "18ed0be758c723a5ca1419b25cd667127cae96e97c9cdfbc80021a5e8192f3fc")
+    }
+
+    func testFrozenRenewalChain_decapsulatesWithTheNewKey() throws {
+        try XCTSkipUnless(XWing.isAvailable, "X-Wing exige iOS 26 / macOS 26")
+        var r = try JSONDecoder().decode(RatchetState.self, from: Data(Self.renewCtState.utf8))
+        XCTAssertNotNil(r.pqSeed, "premissa: há uma chave de renovação pendente")
+        XCTAssertEqual(DoubleRatchet.postQuantumMixCount(r), 2)
+        XCTAssertTrue(Self.renewCtBlock.hasPrefix("BLKH01E.2."))
+        XCTAssertEqual(try text(Self.renewCtBlock, &r), "cadeia de renovação, elevada de novo")
+        XCTAssertEqual(DoubleRatchet.postQuantumMixCount(r), 2 + 1)
+        XCTAssertNil(r.pqSeed, "usada e apagada")
+
+        // Com outra semente pendente a cadeia não abre: é a chave NOVA que entra na raiz.
+        var wrong = try JSONDecoder().decode(RatchetState.self, from: Data(Self.renewCtState.utf8))
+        wrong.pqSeed = Data(repeating: 9, count: 32)
+        XCTAssertThrowsError(try text(Self.renewCtBlock, &wrong)) { XCTAssertEqual($0 as? RatchetError, .undecryptable) }
+    }
+
+    private static let renewAdvertState = #"{"rootKey":"uXgjIr6Hw+/l1e5Rn1iEEoUCYZ7aSWVWr3PJ5m1+EWQ=","dhSelfPriv":"DtHuPIh9HR15/ZsELywO6IHnNiGxmtgsTDeRHQyr1ME=","dhSelfPub":"eoSDl+LwnWqmCZlWefd9mjhdbUdXphn6y1hoVeaIBWE=","sendN":1,"recvN":1,"prevN":1,"skipped":[],"dhRemote":"3mGdlr9DcruX6bivesIyh5sG8EHpwao3BZt34qGw01g=","sendCK":"KarCnL8WoQZFhlVsicPY7MAqD/2AaFysfM2hW7EocBg=","recvCK":"gyouSv9xVtFCoPjj2Syap3PwGN58KhcZNYBzmny7KGg=","pqSent":true,"pqRecv":true,"pqRecvChain":true,"pqTurns":2,"pqMixes":2,"pqMixedAt":1800000000,"pqEpoch":0,"pqPeerUsed":0}"#
+    private static let renewAdvertBlock = "BLKH01E.1.QkhSMQHMK7z9w3SNfG7gjI2UHurS3qYuNCaqSQO33E_Z-YSeZAAAAAEAAAAAKAOxt4oh3Fr639BD5qb9tx1bfRsjNMUJhLxgEHpPIApdLaPqBZjSkEpqx4ueGfJcJ63XjNdS5PALJQBN2rxAVNeHgh_5lwfcIfLXWQ37JlCFLtW0w2uoYt3Tuo0BDplyV5aZtXEE4ElX17oHSYpm2TQBQo_xr163xU5Jh0gHn70Kd-fZSkIVyqKQ6MC1vS9Zzo0h0llgWhR6ONKv_SColrCZFOddWg61r3YzK3Yx9wIc93R2WHwQ4YTssDpOuzOpfP_HkPf2GDkflkwMtkc71IdDqZquXK4KfV2PRMWCOl4F66ykVgUosi5Q_8LRreEG7eqq4gYfaPBnyIDkOOnnMJVU5vDxGJl-pGpnXyFe05NLDk3rtEJOLps25TT7toWIjmwPfCqJ9ZzEGI9dqhTNfTOjaVy4N7h63blrr6NdCJiU2zRj3PTKHcVhk7wPKxiJWViiayzqkcN174Q5kkVD5k1YkLrmLRdw-19lRSLdAOwJrSTrTyPcRHqsJx4ZHrW74kHhcazhO7TwYBAnuENZThCmYJEVeHgMs9tvFIMlWdYBstqhn_ysLtbQqATuU4-rr14KoCUbVVgzvtLZcdkrOuk7Xe1-fU9vKbi_nlsx-ZIqv43ayJTijKT-4D6kX5vlyjb_4nF2M4zoNvhcti6vvHX3Kif5_BA-uxJubkJmPTq8FqTxvtCr2N-kcSz2lWAXib6K6bHeeFQODxkLDVCk-zT7-uQrm60j0bayEQvcvx3Bsc-5fa5OQkZ3-E7EvvwkWtOi33NC6ZVnWb9HUHRv-oazGyuE-NmtgmS_rSEvLONVttTfJx-IQirVJyMXoij6JU8G0HlZIemqu_ZI7KovSpcd9v5d-1DWxp92DSryGXb4KF9nFT6BL48Y8xJI1HpKBBMJUEjISKGuX-aOpBR7RgdjgwzPYa4nBOnvJBOMk16frE1jKa85yVsWjQpdBA3IkZnpV1QQrz_nyaPEUjDudLGpMBp_-muF4fPWywPEYXzXaHpJjSngFKrXkYb-vmMWkaa0mA3iV9WU1PTQel_GiqS37XfBsd7-W2zC5kS400pmO-OcUMUmiZrF30dlgsZc0tTs9Qz3m8hQwKGWC9BoLx_RJUbKGxdrsxvEhCxvFm_yrllOGk6rwGS20_F7modrJWswWexPIewPb8of8NWfZ6zTzixjF5fTwiVUI_yrpq3yWpNNTzmnD9pw2hsWoD1RtS-aaIKXIcoSF60VXw2gJvVb4HDoOGxsBJ_6GBuSjWztZOQxMVwJ2eFAtO8elH8AeruI7pgoes5wpNvbfbqehaWITCb3-taOYsE8Zq58UdVePkgybud8S9mtYZuFy-qDyq_PfuNwafvOwf_QYDP_ynLk-Fls-YlJ_xPBqlsAGRYiXnyftw23UCXbYzg2yFRIwHSi8RAZwRMtDCUCThPKRLxfa9a8lFhDFWdsGzBNqK6UbBrJx2YwWoopWkpEyIyIre2LNirGW0sTHlt82o0CrCFWCGJeV9QI7Aar_cc_eRGEeQ18C-caqLD5s4DJX9cFdl9WxKrIxBWr7HmmuGgFUBZ4lB1jPZIFgIO3iqJd8-0U6wP8TI_zOPu82tT6p2D_F2ZwfdViQXLJuyjIrAzlMgdBNtWnpllgmGsibn5pxfIi6IF6_LFLl_oyKw-GFPLQTpTRV_Akx-0pKP7_pKQBEA5FKzTTMR0yseLMx7199YKkr5LLii8zO4rlnKwSk67DBmscH-EWv_09s8BY9o983qwIf5BMiYHRsNCKC_nAlgwOZJy-Iew4v-Ahh_XGGKnhEtqRdjPxj3lnNpcPyDKfwb4776Z8b0O6oKmasEPt3Z9PINamCYbJ33911q5HrJ5Z8yLcWy3D19ZMYym8E059EzedFww9d7vCDGdSDO422gBMP_eI1z8wczPPlo2wpXfP99yfbv3b8vVNfqtvmYHNmgTaSH1RM14TyAmBl41aI1uMY8BtLfvVHtlTAazDN89X4szb-IeTB-qYBuJWr5AjYA_RQ3KcHHhWJN98RTgRdwp4ILLPVtI9a9ZLjHDVrU4FASl9Pp1UjjKlZIcs01b9_YzmJn6g5jGwg_rmGw"
+    private static let renewCtState = #"{"rootKey":"U3+9DfkpRQJp3F1Dj2aEGVmd3hQc8oTa8FOBcrhnldo=","dhSelfPriv":"NYg1dDS2Zqn1Ywy3skJC0xNWV+GuBOOx8/E7nFOy8YY=","dhSelfPub":"/Nrwx9e0dkDh/8OCL1N5AjgH2fpiW0fTmskkS0NbLjY=","sendN":1,"recvN":1,"prevN":1,"skipped":[],"dhRemote":"f9luLkubHh0N/BTqgie6VqP/75H+z6oQd8kKkT8gWT8=","sendCK":"MxbVbGfsEyqUQsPDuvJ9BthoOHqneQOXBpY7qaXvkZs=","recvCK":"gsZbvgK+o4HmyjtcUkMEF9RmymxdI1HMJ881cuW2NUs=","pqSeed":"vSH09B8Q4/OYxWnFgq+s3GR1+GlaDsGf8CqIfej40FU=","pqSent":true,"pqRecv":true,"pqRecvChain":true,"pqTurns":3,"pqMixes":2,"pqMixedAt":1800000000,"pqEpoch":1,"pqPeerUsed":0}"#
+    private static let renewCtBlock = "BLKH01E.2.QkhSMQJGFBLgEl66XbmbaDtl3hMALVzrAAGs75fVVIOx5iRfIgAAAAEAAAAA99QUQF97xjxwxS4UhSPJAvPSChuQn_DZtGYz5pjrwVZRfK-JFMrc1pyBNLG0BYoFz1sjcwNEQiUZ8CYHLm6jrtg8mvrHqxvI3csbk8PP0l2WG6bpi7PIZvhnDIbdBO_a4vp9N__iMWQFnRdLGHKrL5u8I-e3WJRVRx__KLEnv_fOu8-_AFqyBYPLEW-Nw4NiHHKgRHUt7vMGNLzGS-UzepDXhqeiyQAmIukVUS4_pBOHRWRVZgS3pruAwTnALGV5qrgDlIXlj6P5QEL6kzHNPw6diCWYqzY2srSJIHQTD03sTqX-bzc_B_Nu-_L-J0Xf_SGD0BKRimmF4r_N1UZzq1xZXkuzYTNhLGc1YjRNU0C5oRzaD6r2JKq3ur_aodSyihwj0DzcMhMvTIHsbA1-O452Ii_VP-UJzHLA9lr8WpU9iwaiTmhGtw13BgOjlu22-YonISsdK0DP_FhX5mLnDdv-Hr43wSfu1Tpc5AjvrbZ4dtqqEDQw55h9ofkqyG-G8UEMl4Xi5_Qdw2JFPwnWpVZnjwdFr5Q0D_Vhh6lSPsCdNQ6EOf4ADBrUUJQLX_7Te59BeDiff2GxR3Q9h-kyvPUN42jmlzcmHn9SP2OLSWNClfqA1qXS-YsfTitUvgWF2O6dIosn_dqDMFU4RaoxSYPHhgb6JWyp6uN_Uuo-CowDNq8PoAyH4VoWWR5woH1DdTZnJ_-1efuhD_OKQbYkSjWLWzQ4Qvk0W6VMEtwQh1bKU3aUUkwbJxD-TKcD3bPstVGC-BmaLGhl5aBRDz1TtevgncgtfQMGile1cDUE-wSmPXyGpHOQR86cVwECTbo0JG87wBCIuvMAXyP3UIaTLI72XkiKIwkgLsFv0UWNh_yF5JJGi9B0JQm0ny3-tRuhIQovSx87K90rLFW8K8JS9xKAqr-rLq1554kqa1IAh6Vc1RpcfFedpRYfwQih3fN9pitRnlJDv4JwWMoxBTJdRPshKTX-N2mQPySUNQl2jOeCXx7MzhhGT7FE5akqf0fVuu9O-DHyxGfji0oJhNCdjFXEinvU-eNvlYvotFtvP26LOOhB8RUXpSCAiUuS04X9e8fsSL_gfvcH8DVJpu0FFM-6tYyZ29YPKbR4_QJ60ybpnhFHskzq_q9ENG-JOm-aRX-wM_0qWPCUgzNV5huT_cOX4GJhVkRlVxfl6LRp3CBvrokAEVGRqCShcSQNJX3NIMzZ8l7jggD57EiIZyk9-r3fMNCwt0UlECk-n5b5_ny6qgTuuScl7oI87kveRaT6ZEi0DCOGWBld8qKztkm3bWdBfn0Ns-sn6A6hN8Rq0ZemKp7y0Zc3H6BAVEUcoCrUyrQ_TgIDOxHulK2kQ1qMbkQWGxUNXyECsHdkpCcVTjYmMHOMtQxAdm8kMboHt_KqS_DWStsYK1b9qs6laenVbleWOfGHQcspoZ-IDgVIBMsEQjI0mqPxVnuNCTYOLqX0BmFRiQspEJwWz5vtmargDMOPtf5g794rv4de2yNT45w6ec83xnEtx0FkjSV32iK9A2-2NrrnO0myy6w4CwsCSEGGzxMLC12D6YtJz_UxG5ItyxF6GTzBT5HrYsrSdKsKKOhkHOE8M2zfFBPrwutMhigbIs8an5bRpDNC6i6uMCtUKGmC_jfyzSxOtuDfjcpeLubCbBZrdHyt3g3Cc56jAhEOVu3bokVosYrVLtd8_4nIFdhxzzL8D7QoN6pzoPxRh1BSC7dTr4s5iHvroIVh7gR3DP1EAgFmpaVhRxK6riSZdpD8AzsIDI0V1vQTblckj7vLPBKldYsGV-dm-76I-ukkFSTj6MzWvDQiNuSBFQ4D_yH6dt3bqhaiZSeCu7MZKjgybQof_eqH0FFh"
+
     private static let v1 = [
         "BLKH01E.1.QkhSMQHTD5ColgUwhEBQyLrcg1GkjXehz7k49CmQIQ38BnVRSAAAAAAAAAAAf-sef2o9t5TjWYcKQCp9n9z_FbfjaOKEKiV-jWlA_ansK-tpdZjwy1ujc_NogFvuCDWBVWF3_4ti_-EI4Dy8iKeW6PC8Jhe8XZsJAvRuQ6q3n5naWR9TeF7XJMwrH9CSpsWOfJAn2p6sYoPbVAsrOiRvR8c3nrsS_8Pu5zj9IrlXzNT3MM88KAh4XrCEHZWzbMZalXtcPht_zqNQ0Vcd7htmZbAD35uWSqMH9NhEst9HYIqLkdkCLL2ugQxO0VFfcLTvJ8cCeStN0R3X904Eg2ciJ4wPLlBsZruSLq9r46Ps5PaYn5Vl1zWR8KsEqltJ1VrhdI96wipsmvJOEEgCWBhgEt7HsC8CR1Atqtdi9lo0sVp8jCzQov92fpg",
         "BLKH01E.1.QkhSMQHTD5ColgUwhEBQyLrcg1GkjXehz7k49CmQIQ38BnVRSAAAAAAAAAABYvGNvZRjayJ1QgqXojAT9f-LfT74zdMzauWsjo1WhhFp4c7voi-sQ_Lc90wmwF1i693XnoGFBcGsQc68W-ObniRhYn1QEpyGPm_HJWsT9OJBliPNvbt3ihhEKMrESFTqe4D-QQtbvqtej2KpXpPGQViPBAtUM0CUEP0I32ayqEpZItIwkZOCdUTBhq6EdxV_i3uwm3UZILwHTfJ7FVfx1tCS-nOu7wtkZLrB_0v6t1FQfTDZXFVhkduWpbTSdtkAtxQhmQu3VcohOy20dA0pyPZNNB5efkYt4mhfROf3nWwiHZM5v3l33LsndLZd4djMtnJnyFmJwGhGcX3j2ZmFcRce5Va2lE_D_hfRrbqnleCe4noyvWxf-OMbzpo"

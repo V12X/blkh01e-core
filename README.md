@@ -28,7 +28,7 @@ falhas no [`SECURITY.md`](SECURITY.md).
 ## Verifique você mesmo
 
 ```bash
-swift test                              # 362 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
+swift test                              # 373 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
 python3 Tools/interop_check.py selftest # interop independente em Python (PyCA + argon2-cffi)
 
 # Ratchet e elevação pós-quântica, por uma implementação que não compartilha código com esta:

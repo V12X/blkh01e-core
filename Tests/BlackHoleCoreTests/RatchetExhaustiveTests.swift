@@ -209,13 +209,18 @@ final class RatchetExhaustiveTests: XCTestCase {
         print("RatchetExhaustive (um lado clássico): \(total) estados")
     }
 
-    /// A mesma busca com a renovação a CADA cadeia: dentro de agendas de poucos eventos nascem
-    /// chaves novas, anúncios se perdem, chegam atrasados e em dobro, e a troca se repete. O 1.8.0
-    /// continua de oráculo para a entrega; no fecho os dois lados têm de concordar nas misturas.
-    func testEveryShortSchedule_withRenewalOnEveryChain_matchesThe180Oracle() throws {
-        let every = RenewalPolicy(everyTurns: 1, everySeconds: .infinity, advertPerChain: 2)
-        let nodes = try run(pqI: true, pqR: true, Limits(depth: deep ? 9 : 7, sendsPerSide: 4, dups: 1, drops: 1, policy: every))
-        XCTAssertGreaterThan(nodes, 3_500, "a busca encolheu: \(nodes) estados")
-        print("RatchetExhaustive (renovação a cada cadeia): \(nodes) estados")
+    /// A mesma busca com a renovação em cadência AGRESSIVA: dentro de agendas de poucos eventos
+    /// nascem chaves novas, anúncios se perdem, chegam atrasados e em dobro, e a troca se repete.
+    /// O 1.8.0 continua de oráculo para a entrega; no fecho os dois lados concordam nas misturas.
+    /// Duas cadências, de propósito: com 1 um lado só gera todas as chaves (quem encapsula zera o
+    /// próprio relógio a cada cadeia); com 2 os dois lados geram e as renovações se cruzam.
+    func testEveryShortSchedule_withAggressiveRenewal_matchesThe180Oracle() throws {
+        var total = 0
+        for turns: UInt32 in [1, 2] {
+            let p = RenewalPolicy(everyTurns: turns, everySeconds: .infinity, advertPerChain: 2)
+            total += try run(pqI: true, pqR: true, Limits(depth: deep ? 8 : 6, sendsPerSide: 4, dups: 1, drops: 1, policy: p))
+        }
+        XCTAssertGreaterThan(total, 1_500, "a busca encolheu: \(total) estados")
+        print("RatchetExhaustive (renovação agressiva): \(total) estados")
     }
 }

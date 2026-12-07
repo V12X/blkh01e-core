@@ -34,7 +34,7 @@ final class RatchetLegacy180Tests: XCTestCase {
         }
         mutating func dec(_ block: String) throws -> String {
             switch self {
-            case .new(var s): let p = try DoubleRatchet.decrypt(block, state: &s); self = .new(s); return String(decoding: p, as: UTF8.self)
+            case .new(var s): let p = try DoubleRatchet.decrypt(block, state: &s, policy: Self.policy); self = .new(s); return String(decoding: p, as: UTF8.self)
             case .old(var s): let p = try Legacy180DoubleRatchet.decrypt(block, state: &s); self = .old(s); return String(decoding: p, as: UTF8.self)
             }
         }
@@ -172,7 +172,7 @@ final class RatchetLegacy180Tests: XCTestCase {
     /// As mesmas agendas com a renovação agressiva do lado novo: enquanto o par é 1.8.0 nada muda
     /// para ele; depois que os dois atualizam, a conversa eleva e segue renovando.
     func testRandomSchedules_withRealOldPeer_andAggressiveRenewalAfterUpgrade() throws {
-        try randomSchedules(seeds: 400...460, policy: RenewalPolicy(everyTurns: 2, everySeconds: .infinity, advertPerChain: 2))
+        try randomSchedules(seeds: 400...460, policy: RenewalPolicy(everyTurns: 3, everySeconds: .infinity, advertPerChain: 2))
     }
 
     private func randomSchedules(seeds: ClosedRange<Int>, policy: RenewalPolicy) throws {

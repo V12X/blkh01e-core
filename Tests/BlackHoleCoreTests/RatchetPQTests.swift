@@ -38,8 +38,8 @@ final class RatchetPQTests: XCTestCase {
     private func enc(_ s: String, _ st: inout RatchetState, policy: RenewalPolicy = .never) throws -> String {
         try DoubleRatchet.encrypt(Data(s.utf8), state: &st, maxTokenChars: DoubleRatchet.maxTokenChars, policy: policy)
     }
-    private func dec(_ block: String, _ st: inout RatchetState) throws -> String {
-        String(decoding: try DoubleRatchet.decrypt(block, state: &st), as: UTF8.self)
+    private func dec(_ block: String, _ st: inout RatchetState, policy: RenewalPolicy = .never) throws -> String {
+        String(decoding: try DoubleRatchet.decrypt(block, state: &st, policy: policy), as: UTF8.self)
     }
     /// Bytes do payload (depois do base64url) — é o que de fato trafega.
     private func wireBytes(_ block: String) -> Int {
@@ -459,10 +459,10 @@ final class RatchetPQTests: XCTestCase {
             let idx = rng.int(10) < 6 ? 0 : rng.int(min(q.count, 4))
             let (block, expected) = q.remove(at: idx)
             if rng.int(25) == 0 { return }                     // perdida para sempre
-            XCTAssertEqual(try dec(block, &st), expected, "semente \(seed)")
+            XCTAssertEqual(try dec(block, &st, policy: policy), expected, "semente \(seed)")
             if rng.int(6) == 0 {                               // duplicata: recusada, estado intacto
                 let before = st
-                XCTAssertThrowsError(try dec(block, &st), "replay, semente \(seed)")
+                XCTAssertThrowsError(try dec(block, &st, policy: policy), "replay, semente \(seed)")
                 XCTAssertEqual(st, before, "replay mexeu no estado, semente \(seed)")
             }
         }
@@ -514,12 +514,12 @@ final class RatchetPQTests: XCTestCase {
     /// novas nascendo e sendo usadas no meio de perda, reordenação, replay e gravar/reler. Toda
     /// mensagem entregue abre, e a conversa de fato renovou várias vezes.
     func testRandomSchedules_withAggressiveRenewal_alwaysDeliver_andKeepRenewing() throws {
-        let fast = RenewalPolicy(everyTurns: 2, everySeconds: .infinity, advertPerChain: 2)
+        let fast = RenewalPolicy(everyTurns: 3, everySeconds: .infinity, advertPerChain: 2)
         for seed in 200...260 {
             var (i, r) = try runSchedule(seed: UInt64(seed), initiatorPQ: true, responderPQ: true, toggles: false, policy: fast)
             for k in 0..<3 {
-                XCTAssertEqual(try dec(try enc("fi\(k)", &i, policy: fast), &r), "fi\(k)", "semente \(seed)")
-                XCTAssertEqual(try dec(try enc("fr\(k)", &r, policy: fast), &i), "fr\(k)", "semente \(seed)")
+                XCTAssertEqual(try dec(try enc("fi\(k)", &i, policy: fast), &r, policy: fast), "fi\(k)", "semente \(seed)")
+                XCTAssertEqual(try dec(try enc("fr\(k)", &r, policy: fast), &i, policy: fast), "fr\(k)", "semente \(seed)")
             }
             XCTAssertEqual(DoubleRatchet.postQuantumStatus(i), .established, "semente \(seed)")
             XCTAssertGreaterThan(DoubleRatchet.postQuantumMixCount(i), 4, "semente \(seed): quase não renovou")

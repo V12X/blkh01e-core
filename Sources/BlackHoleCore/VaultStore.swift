@@ -401,6 +401,35 @@ public final class VaultStore {
         return try session.decryptFile(wrappedFileKey: wf, ciphertext: ct, fileID: Self.identityFileID)
     }
 
+    // MARK: - Pré-chave pós-quântica de mensagem (semente X-Wing, 32 B; cifrada sob a MK)
+
+    private static let prekeyFileID = "__msg_pq_prekey__"
+    private func prekeyKey() throws -> String { try session.storageKey("msg-pq-prekey") }
+
+    /// Guarda a semente da pré-chave X-Wing DESTE cofre (a pública viaja com a identidade, no QR e
+    /// no link). Fica num blob próprio, e não junto da identidade, de propósito: uma versão
+    /// anterior do app exige a identidade com exatamente 64 bytes e geraria OUTRA por cima se o
+    /// tamanho mudasse. Aleatória e independente da identidade — derivá-la da privada X25519 a
+    /// entregaria a quem quebra X25519, que é justamente o adversário que ela existe para barrar.
+    /// Some no crypto-shred do cofre; não viaja no arquivo de backup (como a identidade).
+    /// Grava UMA vez: tamanho errado ou tentativa de trocar uma semente que já existe lançam
+    /// `invalidArgument`. Trocar deixaria sem leitura a primeira mensagem de todo contato que já
+    /// tem a pública antiga; se um dia houver rotação, ela precisa de um caminho próprio.
+    public func setMessagePrekeySeed(_ seed: Data) throws {
+        guard seed.count == XWing.seedLength else { throw VaultError.invalidArgument }
+        if let existing = try messagePrekeySeed() {
+            guard existing == seed else { throw VaultError.invalidArgument }
+            return
+        }
+        let (wf, ct) = try session.encryptFile(seed, fileID: Self.prekeyFileID)
+        try blobs.put(try prekeyKey(), Self.packBlob(wf: wf, ct: ct))
+    }
+
+    public func messagePrekeySeed() throws -> Data? {
+        guard let blob = try blobs.get(try prekeyKey()), let (wf, ct) = Self.unpackBlob(blob) else { return nil }
+        return try session.decryptFile(wrappedFileKey: wf, ciphertext: ct, fileID: Self.prekeyFileID)
+    }
+
     // MARK: - Chaveiro de contatos (nome → chave pública), cifrado sob a MK
 
     private static let keyringFileID = "__msg_keyring__"

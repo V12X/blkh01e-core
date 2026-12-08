@@ -18,7 +18,9 @@ de fio que cifram o cofre e as mensagens. A regra de ouro é superfície mínima
   depois". Sem servidor de pré-chaves: a chave viaja dentro do canal já cifrado. E a troca se
   **renova ao longo da conversa** (chave X-Wing nova de tempos em tempos, semente apagada depois
   de usada): quem rouba o estado da conversa e consegue quebrar DH perde o acesso na renovação
-  seguinte. Limites em [`THREAT-MODEL.md`](THREAT-MODEL.md) §4.
+  seguinte. Com a **pré-chave** (1.11.0) — uma chave X-Wing do cofre cuja pública viaja junto com
+  a identidade, no QR e no link — quem a recebeu já envia a **primeira mensagem** elevada.
+  Limites em [`THREAT-MODEL.md`](THREAT-MODEL.md) §4.
 - **Anti-metadado:** padding com quantização de 256 bytes dentro do AEAD.
 - **Deniabilidade:** suporte a cofre falso com custo de KDF uniforme (sem oráculo de timing).
 
@@ -28,7 +30,7 @@ falhas no [`SECURITY.md`](SECURITY.md).
 ## Verifique você mesmo
 
 ```bash
-swift test                              # 373 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
+swift test                              # 401 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
 python3 Tools/interop_check.py selftest # interop independente em Python (PyCA + argon2-cffi)
 
 # Ratchet e elevação pós-quântica, por uma implementação que não compartilha código com esta:

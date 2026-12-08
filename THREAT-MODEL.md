@@ -39,6 +39,14 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
     encapsula na cadeia seguinte e o segredo novo entra na raiz. Cadência padrão: uma mistura a
     cada ~10 idas e voltas ou ~12 h de conversa viva, alternando a direção. É o que dá
     recuperação pós-comprometimento também contra quem quebra DH.
+  - **pré-chave do pareamento (1.11.0):** cada cofre pode ter uma chave X-Wing **estática**, cuja
+    pública viaja junto com a identidade (QR, link). O iniciador que a conhece encapsula para ela
+    ao criar a conversa: a **primeira mensagem já nasce elevada** (cabeçalho v2) e toda a primeira
+    leva carrega o anúncio de uma chave **efêmera** — a resposta encapsula para a efêmera, seja
+    qual for a mensagem que o respondedor abrir primeiro. O respondedor
+    entrega a semente da pré-chave na decifragem (`decrypt(_:state:prekeySeed:)`); ela só é usada
+    na primeira cadeia que ele recebe e nunca entra no estado da conversa. Mesmo fio v2, mesmo
+    registro 0x01: não há formato novo.
   - **Padding anti-metadado** em todos: o tamanho só revela o balde de 256 bytes.
 - **Transporte-agnóstico:** o bloco cifrado viaja por qualquer canal (WhatsApp, AirDrop, relays
   públicos Nostr, rede local). O canal é considerado **hostil por padrão**.
@@ -74,10 +82,40 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
   verificação é o que fecha esse buraco, e é responsabilidade do usuário.
 - **Computador quântico: o que a elevação cobre e o que não cobre.** O alvo é "colher agora,
   decifrar depois" sobre as **conversas**. Fronteiras:
-  - **O começo é clássico.** O que o iniciador envia **antes da primeira resposta** do contato
-    viaja só com X25519; quem gravou isso poderá lê-lo num futuro quântico. Da primeira resposta
-    em diante, não. (Se as chaves X-Wing forem trocadas no pareamento, a 1ª mensagem já nasce
-    elevada — o núcleo suporta; depende do app.)
+  - **O começo, com e sem pré-chave.** Se o iniciador tem a pré-chave do contato (recebeu a
+    chave dele por QR ou link numa versão que a publica), a **primeira mensagem já vai elevada**.
+    Sem ela — contato em versão anterior, chave recebida pela lista de um grupo, conversa criada
+    antes de a pré-chave existir — o que o iniciador envia **antes da primeira resposta** viaja
+    só com X25519, e quem gravou isso poderá lê-lo num futuro quântico; da primeira resposta em
+    diante, não.
+  - **A pré-chave é de longo prazo.** Ela não é apagada depois de usada (outros contatos ainda
+    vão usá-la). Quem gravou o tráfego, quebra DH **e** um dia obtém a semente estática do
+    **respondedor** (cofre aberto) lê a primeira leva do iniciador. Da primeira resposta em
+    diante a raiz leva um segredo de chave efêmera, apagada depois de usada, e ele perde a
+    conversa — fixado em teste, inclusive com a primeira leva longa e lida de trás para a frente
+    (o caso em que a revisão independente derrubou a primeira versão desta frase; por isso toda a
+    primeira leva passou a anunciar a chave efêmera). **Duas exceções**, em que a resposta não
+    encapsula e a conversa segue apoiada na chave estática até a primeira renovação:
+    - o respondedor está com o caminho pós-quântico **desligado** (`postQuantum: false` /
+      `setPostQuantum(false)`) — o app não oferece esse freio ao usuário;
+    - a primeira mensagem que ele abriu **não tinha espaço** para o anúncio (conteúdo a menos de
+      1,3 KB do teto de tamanho; o app limita o conteúdo abaixo disso, então não emite uma).
+    `postQuantumMixCount` distingue: 1 = só a pré-chave; 2 ou mais = já entrou um segredo de
+    chave efêmera. A semente do **iniciador** não abre nada — nem quando ele não tem chave
+    pendente e um respondedor hostil mira a pré-chave dele (fixado em teste). É a mesma natureza
+    da pré-chave de último recurso do PQXDH. A semente é aleatória e independente da identidade:
+    derivá-la da privada X25519 a entregaria justamente a quem quebra X25519.
+  - **Pré-chave trocada, errada ou tirada.** A pública da pré-chave é autenticada só pelo canal
+    por onde veio (a presença, no QR; nada, no link — como a própria identidade), e o número de
+    segurança **não** a cobre. Três casos:
+    - *trocada por outra chave válida:* não vaza, mas a conversa **não começa** — o respondedor
+      não abre a primeira leva (erro igual ao de qualquer bloco que não é para ele) e o
+      iniciador não recebe resposta nem erro. Não há detecção automática; o conserto é receber a
+      chave de novo. Para aquelas mensagens o efeito é X25519 puro contra quem fez a troca;
+    - *corrompida* (não é uma chave X-Wing): é ignorada, e a conversa nasce clássica;
+    - *tirada do link:* a conversa nasce clássica e eleva na primeira resposta, **sem falha
+      nenhuma** — é um rebaixamento silencioso do começo ao que já era o comportamento da 1.10.0.
+      A interface só afirma "desde a primeira mensagem" quando o estado o registra.
   - **Autenticação continua clássica.** A chave X-Wing é autenticada pelo canal X25519. Um
     adversário com computador quântico **no momento da conversa** poderia se passar pelo
     contato. Não é ataque retroativo; é a mesma escolha do PQXDH (Signal) e do PQ3 (Apple).
@@ -113,10 +151,18 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
     para um estado que anunciou chave e passa a rodar num sistema sem X-Wing (anterior ao
     iOS/macOS 26). Não há recuperação além de reiniciar a sessão dos dois lados. Antes da
     elevação começar e depois de ela terminar, voltar de versão é inofensivo.
-  - **Chaves trocadas no pareamento são um contrato entre os dois lados.** Quem recebe a pública
-    X-Wing do par no pareamento já eleva a 1ª mensagem; se o par não inicializar com a semente
-    correspondente, não consegue lê-la. O núcleo não tem como detectar isso — é obrigação de quem
-    integra (hoje o app não usa esse caminho).
+  - **Publicar uma pré-chave é um contrato.** Quem entregou a pública tem de passar a semente
+    correspondente em toda decifragem, enquanto a identidade existir: um iniciador que a tenha
+    vai mirá-la na primeira mensagem, e sem a semente ela não abre — vale também para quem
+    publicou e depois **voltou a uma versão anterior** do núcleo. O núcleo não tem como
+    detectar a falta — é obrigação de quem integra guardar a semente junto da identidade
+    (`VaultStore.setMessagePrekeySeed`, que grava uma vez e recusa troca). A troca simétrica da
+    1.9.0 (`pqSeed` + `peerPQPublicKey` nos dois lados) segue existindo, o app não a usa, e os
+    dois caminhos **não se misturam** na mesma conversa.
+  - **O freio não desfaz a leitura.** Um respondedor com o caminho pós-quântico desligado ainda
+    abre a primeira leva encapsulada para a pré-chave dele (senão o freio custaria mensagens), e
+    a conversa consta como elevada. Religado, ele só recebe um segredo de chave efêmera na
+    renovação seguinte.
 - **Análise de tráfego além do comprimento.** Padding esconde o tamanho exato, não o horário,
   a frequência nem os metadados do canal escolhido (ex.: WhatsApp sabe que você enviou *algo*).
 - **Zeroização completa de memória.** `Data`/`String` do Swift podem deixar cópias na RAM que não
@@ -148,7 +194,7 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
    plaintext parcial/errado. Byte-flip em **toda** posição dos blocos falha (suíte de fuzz).
 2. **Formatos de fio congelados** (`SecureMessage` v1; ratchet v1 e v2): mudanças exigem bump de
    versão com migração; vetores congelados + vetores RFC + interop Python independente na suíte
-   (373 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
+   (401 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
    é a única adição feita a um formato já congelado, e só porque todo leitor v1 publicado ignora
    o que vem depois do tamanho declarado — provado contra o ratchet 1.8.0 de verdade: uma cópia
    congelada dele roda dentro da suíte (`RatchetLegacy180Tests`), e `Tools/cross_version_check.py`
@@ -179,10 +225,12 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
 
 ## 6. Verifique você mesmo
 
-- `swift test` — 373 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
+- `swift test` — 401 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
   Argon2id cruzado com a referência PHC, fuzz determinístico, propriedades do ratchet (FS, healing
   pós-comprometimento, teto FIFO das chaves puladas, fronteiras e quantização do padding) e da
-  elevação pós-quântica (par clássico, atualização no meio, perda, adulteração, rebaixamento).
+  elevação pós-quântica (par clássico, atualização no meio, perda, adulteração, rebaixamento),
+  da renovação e da pré-chave (primeira mensagem elevada, conhecimento assimétrico, semente
+  estática roubada, busca exaustiva de agendas curtas a partir de um começo por pré-chave).
 - `python3 Tools/ratchet_pq_check.py` — um ratchet inteiro em Python, com o X-Wing montado a
   partir da especificação sobre ML-KEM em Python puro: conversa com o binário Swift nos dois
   papéis e eleva junto. `python3 Tools/cross_version_check.py` — núcleo novo x núcleo 1.8.0.

@@ -2,7 +2,8 @@ import Foundation
 import BlackHoleCore
 
 // Usa SÓ a API que já existia na 1.8.0 (initialize/encrypt/decrypt sem parâmetros novos), para
-// compilar igual contra o núcleo antigo e o novo. Ver Package.swift.
+// compilar igual contra o núcleo antigo e o novo. Ver Package.swift. A exceção são os comandos da
+// pré-chave, atrás de `#if PREKEY` (definido só quando a compilação é contra esta árvore).
 
 func hex(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined() }
 func unhex(_ s: String) -> Data {
@@ -32,5 +33,17 @@ case "dec":
     var st = load(a[2])
     do { let p = try DoubleRatchet.decrypt(a[3], state: &st); save(st, a[2]); print(String(decoding: p, as: UTF8.self)) }
     catch { print("ERR \(error)"); exit(2) }
+#if PREKEY
+case "initpk":      // initpk <sk> <pk> <pkDoPar> <préChaveDoPar> <arquivo>
+    let st = try! DoubleRatchet.initialize(identityPrivateKey: unhex(a[2]), identityPublicKey: unhex(a[3]),
+                                           peerIdentityPublicKey: unhex(a[4]), peerPQPublicKey: unhex(a[5]))
+    save(st, a[6])
+case "decpk":       // decpk <arquivo> <bloco> <sementeDaMinhaPréChave>
+    var st = load(a[2])
+    do {
+        let p = try DoubleRatchet.decrypt(a[3], state: &st, prekeySeed: unhex(a[4]))
+        save(st, a[2]); print(String(decoding: p, as: UTF8.self))
+    } catch { print("ERR \(error)"); exit(2) }
+#endif
 default: exit(9)
 }

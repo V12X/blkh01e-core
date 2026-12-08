@@ -51,6 +51,9 @@ public struct RatchetState: Codable, Equatable {
     var pqAdvChain: Bool? = nil     // esta cadeia de envio leva o anúncio da chave de renovação pendente
     var pqProbes: UInt32? = nil     // em quantas cadeias já anunciamos a chave de renovação pendente
     var pqProbeTurns: UInt32? = nil // cadeias de envio nossas desde o último anúncio dela
+
+    // ---- Pré-chave (1.11.0) ----
+    var pqFirst: Bool? = nil        // a 1ª cadeia da conversa já foi de elevação (nasceu pós-quântica)
 }
 
 /// Cadência da renovação pós-quântica. Interna: o app usa `.standard`; a suíte usa cadências
@@ -153,6 +156,28 @@ public struct SkippedKey: Codable, Equatable {
 ///      usada (cuja semente não existe mais) é ignorado.
 /// Nada muda no cabeçalho nem no KDF. Um par na 1.9.0 ignora o registro 0x02 (tipo desconhecido é
 /// pulado) e nunca anuncia um: com ele a conversa fica na mistura inicial, sem quebrar.
+///
+/// ==================== PRÉ-CHAVE DO PAREAMENTO (1.11.0) — MESMO FIO ====================
+/// Sem pré-chave, o que o iniciador envia ANTES da primeira resposta viaja só com X25519. Para a
+/// mensagem nº 1 já nascer elevada, cada cofre pode ter uma chave X-Wing ESTÁTICA (a "pré-chave"),
+/// cuja pública viaja junto com a identidade (QR, link). Uso:
+///   • INICIADOR: `initialize(… peerPQPublicKey: préChaveDoPar)`, sem `pqSeed`. A 1ª cadeia já é
+///     de elevação (cabeçalho v2) e leva, em TODAS as mensagens dela, o anúncio de uma chave
+///     EFÊMERA desta conversa — a resposta do par encapsula para a efêmera, não para uma estática.
+///   • RESPONDEDOR: `initialize` sem nada de pós-quântico e `decrypt(…, prekeySeed: aSuaSemente)`
+///     em toda decifragem. A semente só é usada na PRIMEIRA cadeia que um respondedor recebe, e
+///     só se ela vier em v2; em qualquer outro momento é ignorada. Não fica no estado da conversa.
+/// Consequência honesta: a pré-chave é de longo prazo. Quem gravou o tráfego, quebra o DH e um dia
+/// obtém a semente estática do RESPONDEDOR lê a primeira leva do iniciador (até a 1ª resposta).
+/// Da 1ª resposta em diante a raiz leva um segredo de chave efêmera, apagada depois de usada —
+/// DESDE QUE a resposta tenha encapsulado, o que exige as duas coisas: o respondedor com o
+/// caminho pós-quântico ligado, e a primeira mensagem que ele abriu trazendo o anúncio (só não
+/// traz a que não tem espaço para ele, a poucos bytes do teto de tamanho). Fora disso a conversa
+/// segue apoiada na chave estática até a primeira renovação. `postQuantumMixCount` distingue:
+/// 1 = só a pré-chave; 2 ou mais = já entrou um segredo de chave efêmera.
+/// NÃO misture este caminho com a troca simétrica da 1.9.0 na mesma conversa (um lado com
+/// `pqSeed`, o outro sem): o respondedor simétrico encapsularia para a estática do iniciador.
+/// Nada muda no fio: é o mesmo cabeçalho v2 e o mesmo registro 0x01.
 /// ===================================================================================
 public enum DoubleRatchet {
     private static let magic = Data("BHR1".utf8)
@@ -195,12 +220,21 @@ public enum DoubleRatchet {
     /// derivam a mesma raiz sem mensagem extra de handshake.
     ///
     /// PÓS-QUÂNTICO: por padrão (`postQuantum: true`) a conversa nasce clássica e ELEVA sozinha nas
-    /// primeiras trocas, sem etapa nova para o usuário (ver `postQuantumStatus`). `false` mantém a
-    /// sessão clássica pura.
+    /// primeiras trocas, sem etapa nova para o usuário (ver `postQuantumStatus`). `false` impede
+    /// este lado de anunciar chave e de encapsular. Não o impede de LER: um respondedor que
+    /// publicou pré-chave e a entrega em `decrypt` abre a primeira leva elevada do mesmo jeito
+    /// (senão o freio custaria mensagens) — e a conversa passa a constar como elevada.
     ///
-    /// Pareamento presencial (opcional): se os dois lados já trocaram as públicas X-Wing por um canal
-    /// próprio, passe `pqSeed` (a SUA semente, a que gerou a pública entregue ao par) e
-    /// `peerPQPublicKey` (a dele). Aí a 1ª mensagem do iniciador já nasce elevada. ATENÇÃO: quem
+    /// PRÉ-CHAVE (o caminho recomendado, 1.11.0): passe em `peerPQPublicKey` a pré-chave X-Wing do
+    /// contato, se a tiver, e NÃO passe `pqSeed`. Se você for o iniciador, a 1ª mensagem já nasce
+    /// elevada; se for o respondedor, o parâmetro é ignorado (a chave do iniciador chega dentro da
+    /// conversa) — por isso o app pode passar sempre, sem saber o papel. Quem publicou uma pré-chave
+    /// entrega a semente dela em `decrypt(_:state:prekeySeed:)`. Pré-chave do tamanho certo que não
+    /// é uma chave válida é ignorada (a conversa nasce clássica); tamanho errado lança `.malformed`.
+    ///
+    /// Troca simétrica (1.9.0, segue valendo): se os DOIS lados já trocaram públicas X-Wing por um
+    /// canal próprio, passe `pqSeed` (a SUA semente, a que gerou a pública entregue ao par) e
+    /// `peerPQPublicKey` (a dele). Ninguém anuncia chave dentro da conversa. ATENÇÃO: aqui quem
     /// entregou uma pública TEM de inicializar com a semente correspondente, senão não consegue ler
     /// a 1ª mensagem.
     public static func initialize(identityPrivateKey: Data, identityPublicKey: Data,
@@ -229,15 +263,19 @@ public enum DoubleRatchet {
             var st = RatchetState(rootKey: sk, dhSelfPriv: priv, dhSelfPub: pub,
                                   dhRemote: peerIdentityPublicKey, sendCK: nil, recvCK: nil,
                                   sendN: 0, recvN: 0, prevN: 0, skipped: [])
-            if pqOn, let peerPQ = peerPQPublicKey {
-                // Chave do par já conhecida (pareamento): a PRIMEIRA cadeia já é de elevação.
-                let enc = try encapsulate(to: peerPQ)
+            // Chave do par já conhecida: a PRIMEIRA cadeia já é de elevação. Uma pública do
+            // tamanho certo que NÃO é uma chave X-Wing válida (QR ou link corrompido) não pode
+            // impedir a conversa de existir: aí ela nasce clássica e eleva na primeira resposta,
+            // como com um contato sem pré-chave. Quem pode corromper a chave também podia tirá-la,
+            // com o mesmo efeito — não há o que proteger recusando.
+            if pqOn, let peerPQ = peerPQPublicKey, let enc = try? encapsulate(to: peerPQ) {
                 (st.rootKey, st.sendCK) = kdfRKPQ(rk: sk, dhOut: dhOut, ss: enc.sharedSecret)
                 st.pqCt = enc.ciphertext
                 st.pqSent = true
                 st.pqPeerUsed = 0
                 st.pqMixes = 1
                 st.pqLastEncap = true
+                st.pqFirst = true
             } else {
                 (st.rootKey, st.sendCK) = kdfRK(rk: sk, dhOut: dhOut)
             }
@@ -252,7 +290,12 @@ public enum DoubleRatchet {
                                   sendN: 0, recvN: 0, prevN: 0, skipped: [])
             if !postQuantum { st.pqOff = true }
             st.pqSeed = pqSeed       // idem: quem entregou uma pública tem de conseguir decapsular
-            st.pqPeerPub = peerPQPublicKey   // guardada mesmo desligado: religar o PQ volta a poder elevar
+            // A pública do par só serve ao respondedor na troca SIMÉTRICA (ele também entregou a
+            // dele, e por isso traz `pqSeed`): aí o iniciador guarda a semente e espera por ela.
+            // No caminho da pré-chave o iniciador não guarda semente estática nenhuma — anuncia uma
+            // efêmera dentro da conversa — e encapsular para a pré-chave dele quebraria a resposta.
+            // Guardada mesmo com o PQ desligado: religar volta a poder elevar.
+            if pqSeed != nil { st.pqPeerPub = peerPQPublicKey }
             if paired { st.pqDormant = true }
             return st
         }
@@ -264,6 +307,14 @@ public enum DoubleRatchet {
     public static func postQuantumStatus(_ state: RatchetState) -> PostQuantumStatus {
         guard state.pqSent == true || state.pqRecv == true else { return .classical }
         return state.pqRecvChain == true ? .established : .outbound
+    }
+
+    /// A conversa NASCEU pós-quântica: a primeira cadeia dela já misturou um segredo do KEM (o
+    /// iniciador tinha a pré-chave do contato). `false` = começou clássica e elevou depois — ou
+    /// ainda não elevou; `postQuantumStatus` diz qual. É o que deixa a interface afirmar "desde a
+    /// primeira mensagem" só onde isso é verdade.
+    public static func postQuantumFromFirstMessage(_ state: RatchetState) -> Bool {
+        state.pqFirst == true
     }
 
     /// Quantos segredos do KEM já entraram na raiz desta conversa: 0 = clássica; 1 ou 2 = a elevação
@@ -348,7 +399,14 @@ public enum DoubleRatchet {
                 st.pqProbeTurns = 0
             }
         }
-        let cap = initial ? advertPerChain : policy.advertPerChain
+        // Primeira cadeia de uma conversa que nasceu pela pré-chave: o anúncio da chave efêmera
+        // vai em TODAS as mensagens, sem teto. O respondedor abre a cadeia de envio dele ao ler a
+        // primeira mensagem que chegar — qualquer uma, a ordem é do transporte — e só encapsula
+        // para a efêmera se ESSA mensagem trouxer o anúncio. Com teto, uma primeira leva longa
+        // lida fora de ordem deixava a resposta sem segredo efêmero, e a conversa presa à chave
+        // estática até a renovação. O custo (1,3 KB por mensagem) dura só até a primeira resposta.
+        let prekeyFlight = initial && st.pqFirst == true && st.pqCt != nil
+        let cap = prekeyFlight ? UInt32.max : (initial ? advertPerChain : policy.advertPerChain)
         let recordBytes = 4 + (initial ? 0 : 4) + XWing.publicKeyLength
         let wantsAdvert = initial ? st.pqDormant != true : (st.pqSeed != nil && st.pqAdvChain == true)
 
@@ -392,12 +450,23 @@ public enum DoubleRatchet {
         try decrypt(armored, state: &state, policy: .standard, now: Date(), forcedDH: nil)
     }
 
+    /// `decrypt` para quem publicou uma PRÉ-CHAVE X-Wing junto com a identidade: `prekeySeed` é a
+    /// semente dela. Pode (e deve) ser passada em TODA decifragem — só é usada quando um
+    /// respondedor recebe a primeira cadeia da conversa e ela vem elevada (o iniciador conhecia a
+    /// pré-chave). Fora disso é ignorada, e nunca entra no estado da conversa. `nil` = sem pré-chave.
+    /// Uma semente de tamanho errado só é erro (`.malformed`) no momento em que seria usada: nas
+    /// demais decifragens ela é irrelevante, e não pode derrubar uma conversa em andamento.
+    public static func decrypt(_ armored: String, state: inout RatchetState, prekeySeed: Data?) throws -> Data {
+        try decrypt(armored, state: &state, policy: .standard, now: Date(), forcedDH: nil, prekey: prekeySeed)
+    }
+
     /// `decrypt` com relógio e cadência escolhidos. `forcedDH` existe só para a suíte modelar o
     /// adversário que quebra DH: uma cópia roubada do estado que recebe, a cada passo, o par de
     /// ratchet que a vítima gerou — tudo o que um computador quântico entregaria — e mesmo assim
     /// tem de perder a conversa na renovação seguinte.
     static func decrypt(_ armored: String, state: inout RatchetState, policy: RenewalPolicy = .standard,
-                        now: Date = Date(), forcedDH: (priv: Data, pub: Data)? = nil) throws -> Data {
+                        now: Date = Date(), forcedDH: (priv: Data, pub: Data)? = nil,
+                        prekey: Data? = nil) throws -> Data {
         let msg = try parse(armored)
         var st = state
 
@@ -417,7 +486,7 @@ public enum DoubleRatchet {
         var newChain = false
         if st.dhRemote == nil || msg.dhPub != st.dhRemote! {
             try skipMessageKeys(&st, until: msg.pn)
-            try recvStep(&st, newRemote: msg.dhPub, ct: msg.ct, now: now)
+            try recvStep(&st, newRemote: msg.dhPub, ct: msg.ct, now: now, prekey: prekey)
             newChain = true
         }
         // 3) Pula até o índice desta mensagem na cadeia (guardando as chaves puladas).
@@ -467,7 +536,11 @@ public enum DoubleRatchet {
     /// Passo DH-ratchet, metade de RECEPÇÃO: gira a raiz com a pública nova do outro e deriva a
     /// cadeia de recepção nova. Se a mensagem trouxe texto cifrado do KEM (cabeçalho v2), o segredo
     /// decapsulado entra na raiz junto com o DH — é aqui que a direção do par vira pós-quântica.
-    private static func recvStep(_ st: inout RatchetState, newRemote: Data, ct: Data?, now: Date) throws {
+    private static func recvStep(_ st: inout RatchetState, newRemote: Data, ct: Data?, now: Date,
+                                 prekey: Data? = nil) throws {
+        // Primeira cadeia que um RESPONDEDOR recebe (ele ainda não conhece pública de ratchet do
+        // par): é o único momento em que o iniciador pode ter encapsulado para a pré-chave.
+        let firstChain = st.dhRemote == nil
         // O par abriu cadeia nova em resposta à nossa. Se TODA mensagem dela levou o anúncio (ele
         // começou na 1ª e a cadeia não passou do teto de anúncios) e mesmo assim ele não elevou, ele
         // não sabe (ou não quer) elevar: paramos de anunciar. Um anúncio dele reativa (ver `absorb`).
@@ -489,11 +562,16 @@ public enum DoubleRatchet {
         if let ct {
             // Só existe semente pendente se anunciamos uma chave que ainda não foi usada; texto
             // cifrado que chega sem isso (chave já gasta, par confuso) simplesmente não abre.
-            guard let seed = st.pqSeed,
+            // Única exceção: a PRÉ-CHAVE, na primeira cadeia do respondedor. Depois disso o par só
+            // encapsula para chaves que anunciamos dentro da conversa, então aceitar a pré-chave
+            // mais tarde só daria a um contato um oráculo sobre a chave estática.
+            if st.pqSeed == nil, firstChain, let p = prekey, p.count != XWing.seedLength { throw RatchetError.malformed }
+            guard let seed = st.pqSeed ?? (firstChain ? prekey : nil),
                   let ss = try? XWing.decapsulate(ct, seed: seed) else { throw RatchetError.undecryptable }
             (st.rootKey, st.recvCK) = kdfRKPQ(rk: st.rootKey, dhOut: dhOut, ss: ss)
             noteMix(&st, weEncapsulated: false, now: now)
             st.pqRecv = true
+            if firstChain { st.pqFirst = true }      // a 1ª cadeia recebida já veio elevada
             st.pqSeed = nil              // usada uma vez e apagada: forward secrecy também contra quântico
             st.pqDormant = nil           // quem encapsulou sabe elevar
             st.pqProbes = nil

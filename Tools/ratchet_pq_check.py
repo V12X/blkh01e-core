@@ -28,6 +28,10 @@ Resumo do formato:
   renovação = o mesmo passo de raiz elevado, repetido: quem recebeu a elevação inicial anuncia de
             tempos em tempos uma chave NOVA (0x02); o par encapsula ao abrir a próxima cadeia dele;
             a semente é apagada ao decapsular; anúncio de época já usada é ignorado.
+  pré-chave = chave X-Wing ESTÁTICA do cofre, cuja pública viaja com a identidade         [1.11.0]
+            iniciador que a conhece: a 1ª cadeia já usa a raiz PQ (cabeçalho v2) e leva o anúncio
+            0x01 de uma chave EFÊMERA; respondedor: decapsula com a semente da pré-chave SÓ na
+            primeira cadeia que recebe, e só se ela vier em v2; depois disso ela não vale mais.
   SK      = HKDF(ikm=X25519(idA,idB), salt="BLKH01E/ratchet-sk-v1", info=pkMenor||pkMaior, 32)
   raiz    = HKDF(ikm=DH,        salt=RK, info="BLKH01E/ratchet-rk-v1",    64) → RK'(32) || CK(32)
   raiz PQ = HKDF(ikm=DH || ss,  salt=RK, info="BLKH01E/ratchet-rk-pq-v1", 64)
@@ -177,11 +181,13 @@ class Undecryptable(Exception):
 class Ratchet:
     """Sessão de um lado. `pq=False` é o cliente clássico (nunca anuncia, nunca eleva)."""
 
-    def __init__(self, id_sk, id_pk, peer_pk, pq=True, pq_seed=None, peer_pq_pk=None, dh_sk=None, renew_every=None):
+    def __init__(self, id_sk, id_pk, peer_pk, pq=True, pq_seed=None, peer_pq_pk=None, dh_sk=None, renew_every=None,
+                 prekey_seed=None):
         shared = x_dh(id_sk, peer_pk)
         lo, hi = sorted([id_pk, peer_pk])
         sk = hkdf(shared, SK_SALT, lo + hi, 32)
         self.pq, self.seed, self.peer_pq = pq, pq_seed, peer_pq_pk
+        self.prekey_seed = prekey_seed       # semente da NOSSA pré-chave (só vale na 1ª cadeia recebida)
         self.ct = None                       # texto cifrado do KEM da cadeia de envio atual
         self.sent = self.recv = False        # elevamos / o par elevou
         self.paired = pq and pq_seed is not None and peer_pq_pk is not None
@@ -211,6 +217,8 @@ class Ratchet:
                 self.rk, self.cks = kdf_rk(sk, dh_out)
         else:                                # respondedor
             self.dhs, self.dhr, self.rk, self.cks = id_sk, None, sk, None
+            if pq_seed is None:              # pré-chave do iniciador não serve ao respondedor:
+                self.peer_pq = None          # a chave dele chega anunciada dentro da conversa
 
     def to_swift_json(self) -> str:
         """Este lado, no formato em que o núcleo Swift grava o estado (JSON do `RatchetState`).
@@ -311,14 +319,16 @@ class Ratchet:
         snap = dict(self.__dict__, skipped=dict(self.skipped))     # só comita se abrir
         try:
             new_chain = dh_pub != self.dhr
+            first_chain = self.dhr is None                           # respondedor, 1ª cadeia recebida
             if new_chain:
                 self._skip(pn)
                 self.pn, self.ns, self.nr, self.dhr = self.ns, 0, 0, dh_pub
                 dh_out = x_dh(self.dhs, dh_pub)
                 if ct is not None:                                   # metade de recepção, elevada
-                    if self.seed is None:                            # só abre com chave nossa pendente
+                    seed = self.seed if self.seed is not None else (self.prekey_seed if first_chain else None)
+                    if seed is None:                                 # só abre com chave nossa pendente
                         raise Undecryptable()
-                    ss = xwing_decapsulate(ct, self.seed)
+                    ss = xwing_decapsulate(ct, seed)
                     self.rk, self.ckr = kdf_rk(self.rk, dh_out, ss)
                     self.recv, self.seed = True, None
                     self.turns, self.last_encap, self.mixes = 0, False, self.mixes + 1
@@ -393,14 +403,37 @@ def selftest():
         assert i.decrypt(r.encrypt(b"y%d" % k)) == b"y%d" % k
     assert i.mixes > 6 and abs(i.mixes - r.mixes) <= 1 and i.epoch > 1 and r.epoch > 1, (i.mixes, r.mixes)
     print(f"  ratchet Python↔Python: renovação OK ({i.mixes} misturas em 20 idas e voltas)")
+    # pré-chave: a 1ª mensagem já nasce elevada; a resposta usa a chave EFÊMERA anunciada nela
+    while True:
+        (ask, apk), (bsk, bpk) = gen_identity(), gen_identity()
+        if apk > bpk:
+            break
+    pre = os.urandom(32)
+    i = Ratchet(ask, apk, bpk, peer_pq_pk=xwing_public_key(pre))
+    r = Ratchet(bsk, bpk, apk, peer_pq_pk=xwing_public_key(os.urandom(32)), prekey_seed=pre)
+    m1, m1b = i.encrypt(b"primeira"), i.encrypt(b"segunda")
+    assert m1.startswith("BLKH01E.2.") and m1b.startswith("BLKH01E.2.") and i.seed is not None and i.seed != pre
+    blind = Ratchet(bsk, bpk, apk)
+    try:
+        blind.decrypt(m1); raise AssertionError("abriu sem a pré-chave")
+    except Undecryptable:
+        pass
+    assert r.decrypt(m1b) == b"segunda" and r.decrypt(m1) == b"primeira" and r.recv and r.sent
+    m2 = r.encrypt(b"resposta"); assert m2.startswith("BLKH01E.2.") and i.decrypt(m2) == b"resposta"
+    assert i.sent and i.recv and i.seed is None and i.mixes == 2 and r.mixes == 2
+    m3 = i.encrypt(b"x"); assert m3.startswith("BLKH01E.1.") and r.decrypt(m3) == b"x"
+    print("  ratchet Python↔Python: pré-chave OK (1ª mensagem elevada, resposta para chave efêmera)")
 
 
 class Swift:
     """Um lado da conversa rodando no binário Swift (Tools/ratchet-cli), estado em arquivo."""
 
-    def __init__(self, rcli, path, sk, pk, peer_pk):
-        self.rcli, self.path = rcli, path
-        self._run("init", sk.hex(), pk.hex(), peer_pk.hex(), path)
+    def __init__(self, rcli, path, sk, pk, peer_pk, peer_prekey=None, prekey_seed=None):
+        self.rcli, self.path, self.prekey_seed = rcli, path, prekey_seed
+        if peer_prekey is None:
+            self._run("init", sk.hex(), pk.hex(), peer_pk.hex(), path)
+        else:
+            self._run("initpk", sk.hex(), pk.hex(), peer_pk.hex(), peer_prekey.hex(), path)
 
     def _run(self, *a):
         p = subprocess.run([self.rcli, *a], capture_output=True, text=True)
@@ -412,6 +445,8 @@ class Swift:
         return self._run("enc", self.path, pt.decode())
 
     def decrypt(self, block: str) -> bytes:
+        if self.prekey_seed is not None:
+            return self._run("decpk", self.path, block, self.prekey_seed.hex()).encode()
         return self._run("dec", self.path, block).encode()
 
 
@@ -451,6 +486,7 @@ def interop(rcli):
                 assert py.sent and py.recv and py.seed is None
     hostile_advert(rcli)
     renewal_interop(rcli)
+    prekey_interop(rcli)
     print(f"  Python↔Swift: {total} mensagens, 8 sementes x 2 papéis, com elevação nos dois sentidos")
 
 
@@ -498,6 +534,49 @@ def renewal_interop(rcli):
     print(f"  renovação Python↔Swift: {total} mensagens; chaves novas anunciadas e usadas nos dois sentidos, pelos dois lados")
 
 
+def prekey_interop(rcli):
+    """PRÉ-CHAVE entre as duas implementações, nos dois papéis, com rajadas fora de ordem. Os DOIS
+    lados conhecem a pré-chave um do outro e passam a própria semente em toda decifragem (é como o
+    app usa): só a do respondedor pode ser usada, e só na primeira cadeia."""
+    total = 0
+    for seed in range(6):
+        rng = random.Random(100 + seed)
+        for python_initiates in (True, False):
+            with tempfile.TemporaryDirectory() as d:
+                while True:
+                    (ask, apk), (bsk, bpk) = gen_identity(), gen_identity()
+                    if apk > bpk:
+                        break
+                a_pre, b_pre = os.urandom(32), os.urandom(32)
+                a_pub, b_pub = xwing_public_key(a_pre), xwing_public_key(b_pre)
+                if python_initiates:
+                    py = i = Ratchet(ask, apk, bpk, peer_pq_pk=b_pub, prekey_seed=a_pre)
+                    r = Swift(rcli, f"{d}/r.json", bsk, bpk, apk, peer_prekey=a_pub, prekey_seed=b_pre)
+                else:
+                    i = Swift(rcli, f"{d}/i.json", ask, apk, bpk, peer_prekey=b_pub, prekey_seed=a_pre)
+                    py = r = Ratchet(bsk, bpk, apk, peer_pq_pk=a_pub, prekey_seed=b_pre)
+                versions = []
+                for k in range(5):
+                    for s, t, who in ((i, r, "i"), (r, i, "r")):
+                        burst = []
+                        for j in range(rng.randint(1, 3)):
+                            text = f"k{seed}-{who}{k}.{j}".encode()
+                            block = s.encrypt(text)
+                            burst.append((text, block))
+                            versions.append((who, k, block.split(".")[1]))
+                        rng.shuffle(burst)
+                        for text, block in burst:
+                            got = t.decrypt(block)
+                            assert got == text, (seed, python_initiates, text, got)
+                            total += 1
+                first_flight = [v for who, k, v in versions if who == "i" and k == 0]
+                assert first_flight and all(v == "2" for v in first_flight), "a 1ª leva tinha de sair toda elevada"
+                assert all(v == "2" for who, k, v in versions if who == "r" and k == 0), "e a 1ª resposta também"
+                assert versions[-1][2] == "1", "depois volta ao v1"
+                assert py.sent and py.recv and py.seed is None and py.mixes == 2, (py.sent, py.recv, py.mixes)
+    print(f"  pré-chave Python↔Swift: {total} mensagens, 6 sementes x 2 papéis; 1ª leva e 1ª resposta elevadas")
+
+
 def hostile_advert(rcli):
     """O par anuncia 1216 bytes que não são chave X-Wing. O Swift não pode travar nem perder
     mensagem: segue clássico na direção dele, e eleva quando a chave certa chegar."""
@@ -542,6 +621,17 @@ def vectors():
     paired = Ratchet(i_sk, i_pk, r_pk, pq=True, pq_seed=i_seed, peer_pq_pk=xwing_public_key(r_seed),
                      dh_sk=fixed(b"dh paired"))
     out["v2"] = [paired.encrypt("ratchet v2 congelado, elevado desde a 1ª".encode()), paired.encrypt(b"segunda da cadeia elevada")]
+    # --- pré-chave (1.11.0): o iniciador conhece a pré-chave do respondedor; a 1ª cadeia já é
+    #     elevada e leva o anúncio de uma chave EFÊMERA (não a estática do iniciador). ---
+    pre = Ratchet(i_sk, i_pk, r_pk, peer_pq_pk=xwing_public_key(r_seed), dh_sk=fixed(b"dh prekey"))
+    pre.seed = fixed(b"initiator ephemeral kem seed")
+    out["prekey"] = {"blocks": [pre.encrypt("pré-chave: elevada desde a 1ª, com chave efêmera anunciada".encode()),
+                                pre.encrypt(b"segunda da primeira leva")],
+                     "ephemeralPKSHA256": hashlib.sha256(xwing_public_key(pre.seed)).hexdigest()}
+    rr = Ratchet(r_sk, r_pk, i_pk, prekey_seed=r_seed)
+    for b in reversed(out["prekey"]["blocks"]):
+        rr.decrypt(b)
+    assert rr.recv and rr.sent and pre.decrypt(rr.encrypt(b"ok")) == b"ok" and pre.seed is None
     # --- renovação (1.10.0): o Swift entra no MEIO da conversa, pelo estado exportado ---
     def settled():
         a, b = Ratchet(i_sk, i_pk, r_pk), Ratchet(r_sk, r_pk, i_pk)

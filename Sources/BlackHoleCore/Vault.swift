@@ -86,6 +86,10 @@ public struct Vault {
         for i in 0..<VaultEnvelope.slotCount {
             slots.append(i == realIdx ? realSlot : try junkSlot(aad: aadData))
         }
+        // O formato do embrulho é do keystore, e ele pode mudar entre um `wrap` e o seguinte (uma
+        // camada do aparelho que passa a valer no meio). Slots de tamanhos diferentes num envelope
+        // recém-criado diriam qual é o real: melhor falhar e a pessoa tentar de novo.
+        guard Set(slots.map(\.count)).count == 1 else { throw VaultError.deviceAuthUnavailable }
         var env = shell
         env.slots = slots
         return env
@@ -136,7 +140,9 @@ public struct Vault {
                     continue                                 // slot-lixo/adulterado: não abre este, segue
                 }
             } catch {
-                continue
+                // Um erro que o keystore não classificou não é prova de material errado: tratado
+                // como código errado, contaria como tentativa. Indisponível.
+                throw VaultError.deviceAuthUnavailable
             }
             if let mkData = AEAD.open(inner, key: pdk, aad: aadData), found == nil {
                 found = SymmetricKey(data: mkData)
@@ -169,15 +175,15 @@ public struct Vault {
         // Acha o índice do slot que a senha real abre. `unwrap` distingue B6: indisponibilidade do
         // Enclave sobe como `.deviceAuthUnavailable` (não vira "senha errada" espúria); slot-lixo
         // apenas não abre.
+        // Como no `open`, passa por TODOS os slots antes de decidir (sem parar no primeiro que
+        // casa): a resposta "dispositivo indisponível" não pode depender de o código estar certo.
         var realIdx: Int?
         for (i, slot) in env.slots.enumerated() {
             let inner: Data
             do { inner = try device.unwrap(slot) }
-            catch let e as DeviceKeystoreError {
-                if case .corrupted = e { continue }
-                throw VaultError.deviceAuthUnavailable
-            }
-            if AEAD.open(inner, key: realPDK, aad: aadData) != nil { realIdx = i; break }
+            catch DeviceKeystoreError.corrupted { continue }
+            catch { throw VaultError.deviceAuthUnavailable }
+            if AEAD.open(inner, key: realPDK, aad: aadData) != nil, realIdx == nil { realIdx = i }
         }
         guard let realIdx else { throw VaultError.wrongPasswordOrNoVault }
 
@@ -193,7 +199,7 @@ public struct Vault {
         let decoyMK = SymmetricKey(size: .bits256)
         var updated = env
         updated.slots[otherIdx] = try sealSlot(masterKey: decoyMK, pdk: decoyPDK, aad: aadData)
-        return (updated, VaultSession(masterKey: decoyMK))
+        return (try settled(updated), VaultSession(masterKey: decoyMK))
     }
 
     /// Boundary ÚNICO de persistência: decodifica o envelope do disco e unifica QUALQUER falha
@@ -232,17 +238,33 @@ public struct Vault {
         for (i, slot) in env.slots.enumerated() {
             let inner: Data
             do { inner = try device.unwrap(slot) }
-            catch let e as DeviceKeystoreError {
-                if case .corrupted = e { continue }
-                throw VaultError.deviceAuthUnavailable   // B6: Enclave indisponível ≠ senha errada
+            catch DeviceKeystoreError.corrupted { continue }
+            catch { throw VaultError.deviceAuthUnavailable }   // B6: Enclave indisponível ≠ senha errada
+            // Sem parar no primeiro que casa — ver `setDecoy`.
+            if let mkData = AEAD.open(inner, key: oldPDK, aad: aadData), matchedIdx == nil {
+                matchedIdx = i; mk = SymmetricKey(data: mkData)
             }
-            if let mkData = AEAD.open(inner, key: oldPDK, aad: aadData) { matchedIdx = i; mk = SymmetricKey(data: mkData); break }
         }
         guard let matchedIdx, let mk else { throw VaultError.wrongPasswordOrNoVault }
         let newPDK = try KeyDerivation.deriveKey(password: newPassword, salt: env.salt, params: env.kdf)
         var updated = env
         updated.slots[matchedIdx] = try sealSlot(masterKey: mk, pdk: newPDK, aad: aadData)
-        return updated
+        return try settled(updated)
+    }
+
+    /// Fecho de toda operação que regrava UM slot de um envelope que já existe (trocar o código,
+    /// configurar o cofre falso): os demais slots passam pela atualização do fator-dispositivo, e
+    /// o resultado só sai se todos tiverem o mesmo tamanho. Sem isso, um envelope gravado antes de
+    /// uma camada nova do aparelho ficaria com o slot regravado no formato novo e o outro no
+    /// antigo — e "o slot que o meu código não abre é mais novo que o meu" prova um segundo cofre
+    /// (um slot-lixo só nasce junto com o envelope; nunca é regravado depois). Qualquer dúvida,
+    /// a operação falha como dispositivo indisponível e nada é gravado.
+    private func settled(_ env: VaultEnvelope) throws -> VaultEnvelope {
+        let out: VaultEnvelope
+        do { out = try upgradingDeviceLayer(env) ?? env }
+        catch { throw VaultError.deviceAuthUnavailable }
+        guard Set(out.slots.map(\.count)).count == 1 else { throw VaultError.deviceAuthUnavailable }
+        return out
     }
 
     // MARK: - Frase de recuperação (2º envelope da MESMA MK, sob a frase)
@@ -270,6 +292,72 @@ public struct Vault {
         guard let mk = try unlockMasterKey(env: recEnv, password: phrase) else { throw VaultError.wrongPasswordOrNoVault }
         let newMain = try makeEnvelope(masterKey: mk, password: newPassword, kdf: kdf)
         return (newMain, VaultSession(masterKey: mk))
+    }
+
+    // MARK: - Fator-dispositivo: atualização do embrulho e identidade do envelope
+
+    /// Passa TODOS os slots pela atualização do fator-dispositivo (`DeviceKeystore.upgraded`) e
+    /// devolve o envelope novo, ou `nil` se nenhum slot mudou. Não pede código nem abre nada: a
+    /// atualização cobre os bytes que já estão no disco.
+    ///
+    /// Tudo ou nada, nos dois sentidos, para não sobrar um envelope com slots em formatos
+    /// diferentes (o que marcaria um deles como "gravado em outro momento"):
+    ///   - se o keystore falhar num slot, lança e nada muda;
+    ///   - se o keystore cobrir uns slots e deixar outros como estão (um embrulho que ele não
+    ///     reconhece), o resultado teria tamanhos diferentes: lança `corrupted` e nada muda.
+    /// Só toca envelopes de uma versão que este núcleo abre e com o número fixo de slots; os
+    /// demais (gravados por uma versão mais nova do app) ficam como estão (`nil`).
+    public func upgradingDeviceLayer(_ env: VaultEnvelope) throws -> VaultEnvelope? {
+        guard Vault.supportedVersions.contains(env.version),
+              env.slots.count == VaultEnvelope.slotCount else { return nil }
+        var updated = env
+        var changed = false
+        for (i, slot) in env.slots.enumerated() {
+            if let newer = try device.upgraded(slot) {
+                updated.slots[i] = newer
+                changed = true
+            }
+        }
+        guard changed else { return nil }
+        guard Set(updated.slots.map(\.count)).count == 1 else { throw VaultError.corrupted }
+        return updated
+    }
+
+    /// O mesmo, de bytes para bytes. `nil` também quando os bytes não são um envelope, ou quando
+    /// trazem algo que esta versão não conhece (um campo a mais, gravado por um app mais novo):
+    /// regravar pelo nosso modelo apagaria esse campo, então o arquivo fica como está.
+    public func upgradingDeviceLayer(envelopeData data: Data) throws -> Data? {
+        guard let env = try? JSONDecoder().decode(VaultEnvelope.self, from: data),
+              let original = try? JSONSerialization.jsonObject(with: data) as? NSDictionary,
+              let ours = try? JSONSerialization.jsonObject(with: try encodeEnvelope(env)) as? NSDictionary,
+              original == ours,
+              let newer = try upgradingDeviceLayer(env) else { return nil }
+        return try encodeEnvelope(newer)
+    }
+
+    /// Impressão digital do envelope que NÃO depende do embrulho do dispositivo: SHA-256 sobre os
+    /// parâmetros (versão, KDF, salt) e o conteúdo de cada slot já sem a camada do aparelho. Fica
+    /// igual depois de `upgradingDeviceLayer`; muda se qualquer slot for regravado (senha nova,
+    /// frase nova, outro cofre). `nil` se o fator-dispositivo não abrir algum slot agora.
+    public func contentDigest(of env: VaultEnvelope) -> Data? {
+        var h = SHA256()
+        h.update(data: Data("BLKH01E/envelope-content-v1".utf8))
+        let a = aad(for: env)
+        withUnsafeBytes(of: UInt32(a.count).bigEndian) { h.update(bufferPointer: $0) }
+        h.update(data: a)
+        withUnsafeBytes(of: UInt32(env.slots.count).bigEndian) { h.update(bufferPointer: $0) }
+        for slot in env.slots {
+            guard let inner = try? device.unwrap(slot) else { return nil }
+            withUnsafeBytes(of: UInt32(inner.count).bigEndian) { h.update(bufferPointer: $0) }
+            h.update(data: inner)
+        }
+        return Data(h.finalize())
+    }
+
+    /// O mesmo, a partir dos bytes do envelope. `nil` se não forem um envelope.
+    public func contentDigest(ofEnvelopeData data: Data) -> Data? {
+        guard let env = try? JSONDecoder().decode(VaultEnvelope.self, from: data) else { return nil }
+        return contentDigest(of: env)
     }
 
     /// Trabalho de isca para "cofre inexistente" — MESMO custo (`.standard()`) de um open real,

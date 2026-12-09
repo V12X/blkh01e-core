@@ -11,6 +11,11 @@ de fio que cifram o cofre e as mensagens. A regra de ouro é superfície mínima
 
 - **Cofre em repouso:** Argon2id (libsodium) → ChaCha20-Poly1305 (CryptoKit), com envelope
   versionado e parâmetros de KDF persistidos.
+- **Fator do aparelho em duas camadas:** o embrulho da chave-mestra feito pelo aparelho (P-256 no
+  Secure Enclave, no app) é coberto por **ML-KEM-768** (`DeviceHybridWrap`): uma cópia do disco
+  guardada hoje não perde a trava do aparelho se a P-256 cair para um computador quântico. Não é
+  "autenticação pós-quântica": com o aparelho desbloqueado e código rodando como o app, o Enclave
+  desfaz as duas camadas (ver `THREAT-MODEL.md` §4).
 - **Mensagens:** identidades **X25519** trocadas por QR; conversa com **Double Ratchet** (à la
   Signal, sem servidor) — forward secrecy e recuperação pós-comprometimento.
 - **Pós-quântico híbrido:** a conversa mistura um segredo **X-Wing** (X25519 + ML-KEM-768, nativo
@@ -34,7 +39,7 @@ falhas no [`SECURITY.md`](SECURITY.md).
 ## Verifique você mesmo
 
 ```bash
-swift test                              # 446 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
+swift test                              # 471 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
 python3 Tools/interop_check.py selftest # interop independente em Python (PyCA + argon2-cffi)
 
 # Ratchet e elevação pós-quântica, por uma implementação que não compartilha código com esta:
@@ -42,6 +47,9 @@ pip install cryptography kyber-py==1.2.0
 python3 Tools/ratchet_pq_check.py selftest
 swift build -c release --package-path Tools/ratchet-cli
 python3 Tools/ratchet_pq_check.py interop Tools/ratchet-cli/.build/release/rcli
+
+# Camada pós-quântica do fator-dispositivo, refeita em Python a partir da documentação do formato:
+python3 Tools/device_pq_check.py vectors Tools/device-pq-vectors.json
 
 # O núcleo novo conversa com o 1.8.0 publicado? (compila os dois e põe para conversar)
 python3 Tools/cross_version_check.py

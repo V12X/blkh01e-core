@@ -19,6 +19,14 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
 - **Cofre local:** código numérico (mín. 8 dígitos, + palavra-chave opcional) → **Argon2id**
   (libsodium, custo *moderate* uniforme) → chave-mestra (MK) → **ChaCha20-Poly1305** em tudo.
   Chave por arquivo (FEK) embrulhada sob a MK; **apagar = destruir a chave**.
+- **Fator do aparelho, em duas camadas:** a chave-mestra embrulhada pelo código é embrulhada de
+  novo por uma chave que não sai do aparelho (no app: P-256 no Secure Enclave). É o que impede
+  uma cópia do disco de ser atacada fora dele só com tentativas de código. Desde a 1.13.0 esse
+  embrulho é coberto por uma segunda camada, **ML-KEM-768** (`DeviceHybridWrap`, formato v1
+  congelado; no app a chave privada também nasce e fica no Secure Enclave). Para abrir é preciso
+  desfazer as duas: se um computador quântico derrubar a P-256, a ML-KEM segura; se a ML-KEM
+  tiver uma falha, a P-256 segura. A camada cobre os bytes que já estão no disco, sem pedir o
+  código, e todos os slots de uma vez.
 - **Cofre falso (deniability):** um segundo código abre um cofre à parte. Os *slots* do envelope
   são indistinguíveis, e **todo** caminho de abertura (real, falso, senha errada, envelope
   malformado) paga o **mesmo custo de KDF** — sem oráculo de timing. A negação é criptográfica,
@@ -85,6 +93,28 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
 - **Troca de QR não verificada (MITM presencial).** Se você escaneia o QR de um impostor, cifra
   para o impostor. O app oferece o **número de segurança** para conferir fora de banda — a
   verificação é o que fecha esse buraco, e é responsabilidade do usuário.
+- **Camada pós-quântica do aparelho: o que cobre e o que não cobre.** O alvo é a cópia do disco
+  guardada hoje para ser atacada no futuro: sem a camada, quem um dia quebrar a P-256 tira o
+  fator do aparelho do caminho e fica só com o código numérico pela frente. Fronteiras:
+  - **Não é autenticação pós-quântica.** Quem tem o aparelho DESBLOQUEADO e roda código como o
+    app pede ao Secure Enclave para desfazer as duas camadas hoje, sem quebrar nada. A camada
+    não muda isso, e a clássica também nunca mudou: é o item "aparelho comprometido" acima.
+  - **Cópias anteriores à cobertura.** O mesmo conteúdo já esteve no disco só com a P-256.
+    Imagens e backups do aparelho tirados antes, e restos do arquivo substituído na memória
+    flash, não ganham a camada. Trocar o código não gira a chave-mestra; só um cofre novo
+    (chave-mestra nova) deixa essas cópias sem valor.
+  - **A chave pode se perder.** A chave ML-KEM do Enclave é guardada como um blob opaco (que só
+    aquele Enclave reabre) num item do Keychain. Se o item sumir, o cofre não abre mais naquele
+    aparelho e a saída é o backup. O app nunca cria outra chave por cima de um cofre coberto, e
+    esse estado responde "dispositivo indisponível", que não conta como código errado.
+  - **Quem escreve no Keychain do app.** Trocar aquele item desvia os embrulhos futuros para
+    outra chave, tira o cofre do ar ou, com outra chave válida no lugar, faz o código certo
+    responder como errado. O app guarda, lê e apaga o item só no seu grupo privado do Keychain
+    (a extensão de AutoFill não o alcança), então isso exige executar código como o app: fora
+    do escopo, como todo aparelho comprometido.
+  - **Hardware sem ML-KEM no Enclave** segue no embrulho clássico de sempre.
+  - **Identidade.** As chaves de identidade das conversas (X25519 de longo prazo) continuam
+    clássicas: a elevação protege o conteúdo das conversas, não a autenticação de quem fala.
 - **Computador quântico: o que a elevação cobre e o que não cobre.** O alvo é "colher agora,
   decifrar depois" sobre as **conversas**. Fronteiras:
   - **O começo, com e sem pré-chave.** Se o iniciador tem a pré-chave do contato (recebeu a
@@ -217,7 +247,7 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
    plaintext parcial/errado. Byte-flip em **toda** posição dos blocos falha (suíte de fuzz).
 2. **Formatos de fio congelados** (`SecureMessage` v1; ratchet v1 e v2): mudanças exigem bump de
    versão com migração; vetores congelados + vetores RFC + interop Python independente na suíte
-   (446 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
+   (471 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
    é a única adição feita a um formato já congelado, e só porque todo leitor v1 publicado ignora
    o que vem depois do tamanho declarado — provado contra o ratchet 1.8.0 de verdade: uma cópia
    congelada dele roda dentro da suíte (`RatchetLegacy180Tests`), e `Tools/cross_version_check.py`
@@ -243,12 +273,23 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
    limites duros. No ratchet, quem ENVIA não passa de 1.048.576 caracteres de bloco armado (o que
    todo leitor publicado abre); quem LÊ aceita até 8 MiB desde a 1.9.0 — o leitor aprende antes de
    alguém enviar, que é a única ordem em que aumentar o tamanho não perde mensagem.
+5a. **Fator do aparelho: nada pela metade, e indisponível não é código errado.**
+   `DeviceHybridWrap` v1 é formato congelado (vetores fixos, escritos também por um verificador
+   Python independente). Toda operação que regrava UM slot de um envelope (trocar o código,
+   configurar o cofre falso) devolve o envelope com todos os slots no mesmo formato e do mesmo
+   tamanho, ou falha sem gravar nada: um slot mais novo ao lado de um mais antigo provaria um
+   segundo cofre. A cobertura de um envelope existente é tudo ou nada, não toca envelopes de
+   uma versão que este núcleo não abre nem campos que ele não conhece, e não muda a impressão
+   digital do conteúdo (`contentDigest`, vetor fixo). "Dispositivo indisponível" nunca depende
+   de o código estar certo, em nenhum caminho (abrir, trocar o código, cofre falso), e um erro
+   que o keystore não classificou é indisponibilidade, nunca "código errado". Um envelope novo
+   nunca nasce com slots de tamanhos diferentes.
 6. **Zero telemetria.** O núcleo não faz rede. O app só toca a rede nos transportes que o usuário
    escolhe (relays, rede local) e no iCloud do próprio usuário.
 
 ## 6. Verifique você mesmo
 
-- `swift test` — 446 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
+- `swift test` — 471 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
   Argon2id cruzado com a referência PHC, fuzz determinístico, propriedades do ratchet (FS, healing
   pós-comprometimento, teto FIFO das chaves puladas, fronteiras e quantização do padding) e da
   elevação pós-quântica (par clássico, atualização no meio, perda, adulteração, rebaixamento),
@@ -257,6 +298,9 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
 - `python3 Tools/ratchet_pq_check.py` — um ratchet inteiro em Python, com o X-Wing montado a
   partir da especificação sobre ML-KEM em Python puro: conversa com o binário Swift nos dois
   papéis e eleva junto. `python3 Tools/cross_version_check.py` — núcleo novo x núcleo 1.8.0.
+- `python3 Tools/device_pq_check.py vectors Tools/device-pq-vectors.json` — a camada
+  pós-quântica do aparelho refeita em Python (ML-KEM em Python puro + PyCA): abre o blob gravado
+  pelo Swift e o Swift abre o dela; um byte trocado em qualquer região impede a abertura.
 - `python3 Tools/interop_check.py selftest` — implementação Python 100% independente (PyCA
   `cryptography` + `argon2-cffi`) decifra blocos gerados pelo app, e o app decifra os dela.
 - Histórico do repositório varrido com gitleaks (config em `.gitleaks.toml`): sem segredos.

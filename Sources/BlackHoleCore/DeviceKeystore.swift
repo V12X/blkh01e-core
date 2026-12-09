@@ -17,6 +17,16 @@ public protocol DeviceKeystore {
     /// Deve lançar `DeviceKeystoreError`: `.authenticationCancelled/.authenticationUnavailable`
     /// para falhas de auth do dispositivo, `.corrupted` para material inválido.
     func unwrap(_ data: Data) throws -> Data
+    /// Atualiza um embrulho gravado por uma versão anterior DESTE keystore para o formato que
+    /// `wrap` produz hoje, sem abrir o que está dentro. `nil` = já está no formato atual (ou este
+    /// keystore não tem formato mais novo). O resultado tem de abrir, por `unwrap`, exatamente o
+    /// mesmo conteúdo. Lança se a atualização existe mas não pôde ser feita agora (ex.: aparelho
+    /// trancado) — quem chama deixa o embrulho como está e tenta depois.
+    func upgraded(_ wrapped: Data) throws -> Data?
+}
+
+public extension DeviceKeystore {
+    func upgraded(_ wrapped: Data) throws -> Data? { nil }
 }
 
 #if DEBUG

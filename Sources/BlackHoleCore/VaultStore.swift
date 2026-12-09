@@ -199,6 +199,23 @@ public final class VaultStore {
         try VaultArchive.export(session: session, items: index, blobs: blobs, passphrase: passphrase)
     }
 
+    /// Retrato COERENTE para um backup: a lista de itens e o blob do índice do mesmo instante. Quem
+    /// grava o backup fora da thread principal precisa dos dois juntos — lidos em momentos
+    /// diferentes, um item acrescentado no intervalo apareceria no índice sem ter sido copiado.
+    /// Cofre que nunca gravou item não tem blob de índice: devolve `Data()` (índice vazio).
+    public func archiveSnapshot() throws -> (items: [VaultItem], indexBlob: Data) {
+        (index, try blobs.get(try indexKey()) ?? Data())
+    }
+
+    /// Quantos bytes de corpos o arquivo portátil (ou a primeira cópia de um conjunto de backup)
+    /// deste cofre vai ocupar — índice + conteúdo dos itens, por `stat`, sem ler nada. É o número
+    /// que o app compara com o espaço livre ANTES de começar: não há mais teto fixo de tamanho.
+    public func archiveByteCount() throws -> Int {
+        var total = try blobs.size(try indexKey()) ?? 0
+        for item in index { total += try blobs.size(try contentKey(item.id)) ?? 0 }
+        return total
+    }
+
     public func read(_ item: VaultItem) throws -> Data {
         guard let ct = try blobs.get(try contentKey(item.id)) else { throw VaultError.corrupted }
         return try session.decryptFile(wrappedFileKey: item.wrappedFileKey, ciphertext: ct, fileID: item.id)

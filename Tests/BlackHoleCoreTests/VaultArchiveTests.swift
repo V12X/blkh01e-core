@@ -156,6 +156,36 @@ final class VaultArchiveTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
+    /// O teto de 200 MB das versões até a 1.11.0 acabou: um cofre maior exporta e restaura, em
+    /// streaming, nos dois sentidos. (Três itens de 70 MB; o número antigo fica só como aviso.)
+    func testArchiveAboveTheLegacyLimit_exportsAndRestores() throws {
+        let vault = Vault(device: deviceA())
+        let (_, session) = try vault.create(password: "senha-real", kdf: .testFast())
+        let blobs = InMemoryBlobStore()
+        let store = try VaultStore(session: session, blobs: blobs)
+        let chunk = 70_000_000
+        for k in 0..<3 {
+            try store.add(content: Data(repeating: UInt8(0x30 + k), count: chunk), kind: .video, drawer: .photosVideos,
+                          name: "v\(k).mov", createdAt: Double(k), id: "big\(k)")
+        }
+        XCTAssertGreaterThan(try store.archiveByteCount(), VaultArchive.legacyReaderLimitBytes)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("grande-\(UUID().uuidString).blkh01e")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try VaultArchive.export(session: session, items: store.items(), blobs: blobs, passphrase: "frase", params: .testFast(), to: url)
+        let size = try XCTUnwrap((try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue)
+        XCTAssertGreaterThan(size, 3 * chunk)
+
+        let blobsB = InMemoryBlobStore()
+        let (_, sessionB) = try VaultArchive.restore(from: url, passphrase: "frase", into: blobsB, device: deviceB(),
+                                                     newPassword: "nova", kdf: .testFast())
+        let storeB = try VaultStore(session: sessionB, blobs: blobsB)
+        XCTAssertEqual(storeB.items().count, 3)
+        for item in storeB.items() {
+            let d = try storeB.read(item)
+            XCTAssertEqual(d.count, chunk); XCTAssertEqual(d.first, d.last)
+        }
+    }
+
     func testExport_emptyVault_roundTrips() throws {
         let vault = Vault(device: deviceA())
         let (_, session) = try vault.create(password: "p", kdf: .testFast())
@@ -311,6 +341,29 @@ final class VaultArchiveTests: XCTestCase {
         XCTAssertThrowsError(try VaultArchive.restore(archive, passphrase: "f", into: InMemoryBlobStore(),
                                                       device: deviceB(), newPassword: "nova", kdf: .testFast())) {
             XCTAssertEqual($0 as? ArchiveError, .malformed)
+        }
+    }
+
+    /// Os dois pedaços lidos ANTES de autenticar (a MK embrulhada e o diretório) têm teto: um
+    /// arquivo hostil não escolhe quanto o leitor aloca e lê antes de descobrir que a frase não abre.
+    func testRestore_oversizedPreAuthChunks_areMalformed_notRead() throws {
+        let (_, session, store, blobs) = try seededVaultA()
+        let good = try VaultArchive.export(session: session, items: store.items(), blobs: blobs,
+                                           passphrase: "f", params: .testFast())
+        func be(_ v: UInt32) -> Data { var b = v.bigEndian; return withUnsafeBytes(of: &b) { Data($0) } }
+        // MK embrulhada "de 300 bytes" (a verdadeira tem 60), com arquivo de sobra para o comprimento caber.
+        var a = good
+        a.replaceSubrange(30..<34, with: be(300))
+        a.append(Data(count: 1024))
+        // Diretório "de 65 MiB", idem.
+        let wrappedLen = Int(good.subdata(in: 30..<34).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }.bigEndian)
+        var b = good
+        b.replaceSubrange((34 + wrappedLen)..<(38 + wrappedLen), with: be(UInt32(VaultArchive.maxDirectoryBytes + 1)))
+        for forged in [a, b] {
+            XCTAssertThrowsError(try VaultArchive.restore(forged, passphrase: "f", into: InMemoryBlobStore(),
+                                                          device: deviceB(), newPassword: "n", kdf: .testFast())) {
+                XCTAssertEqual($0 as? ArchiveError, .malformed)
+            }
         }
     }
 

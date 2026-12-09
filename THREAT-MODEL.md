@@ -50,8 +50,13 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
   - **Padding anti-metadado** em todos: o tamanho só revela o balde de 256 bytes.
 - **Transporte-agnóstico:** o bloco cifrado viaja por qualquer canal (WhatsApp, AirDrop, relays
   públicos Nostr, rede local). O canal é considerado **hostil por padrão**.
-- **Backup:** arquivo único cifrado localmente pela frase de recuperação (12 palavras) antes de
-  tocar o iCloud do usuário. A Apple recebe só ciphertext.
+- **Backup:** cifrado localmente pela frase de backup (12 palavras) antes de tocar o iCloud do
+  usuário; a Apple recebe só ciphertext. Dois formatos: o **arquivo único** `.blkh01e`
+  (`VaultArchive`, exportação manual) e o **conjunto em fatias** (`VaultBackupSet`, backup
+  automático): um manifesto pequeno mais fatias de tamanho fixo, em que cada atualização grava só
+  as fatias novas e a última. O manifesto só é regravado quando a cópia fecha; o progresso de uma
+  cópia em andamento vai num arquivo à parte, que não leva a chave embrulhada nem o índice.
+  Nenhum dos dois formatos tem teto de tamanho.
 
 ## 2. Ativos protegidos
 
@@ -168,8 +173,26 @@ código, os formatos e os algoritmos. A única coisa secreta são as chaves.
 - **Zeroização completa de memória.** `Data`/`String` do Swift podem deixar cópias na RAM que não
   conseguimos zerar (limitação da plataforma). Buffers da libsodium são zerados onde possível.
   Mitigação sistêmica: auto-bloqueio, tela-para-baixo, veil de privacidade.
-- **Metadados do backup.** O arquivo `.blkh01e` no iCloud revela existência, tamanho aproximado e
-  datas — não o conteúdo.
+- **Metadados do backup.** O backup no iCloud revela existência, tamanho total e datas — não o
+  conteúdo, nem quantos itens o cofre tem, nem o tamanho de cada um (as fatias têm tamanho fixo;
+  só a última varia). Quem observa a pasta ao longo do tempo vê **quando** o cofre cresceu e
+  **quanto** — o arquivo único já mostrava o mesmo pela diferença de tamanho entre versões.
+- **Item apagado, no backup.** Apagar um item tira a chave dele do manifesto na próxima
+  atualização que **fechar** — enquanto uma cópia grande estiver em andamento, o manifesto
+  anterior (com o índice anterior) segue no destino. O conteúdo cifrado fica nas fatias, sem
+  chave, até a compactação. O limite: se o
+  provedor guardar uma **versão anterior do manifesto** (o iCloud Drive mantém versões por um
+  tempo), quem tiver essa versão, as fatias e a frase reabre o item. Vale igual para o arquivo
+  único. Apagar de verdade do backup = "regravar" e esperar o provedor descartar as versões.
+- **O conteúdo das fatias só é conferido ao restaurar.** A cada atualização confere-se, pelo
+  nome, que as fatias da cópia atual continuam no destino, e o que dependia de uma fatia ausente
+  é gravado de novo. Fatia truncada ou alterada (falha do provedor, ou alguém com acesso de
+  escrita à pasta) só aparece na restauração, que confere o SHA-256 de cada uma e recusa. Quem
+  escreve na pasta pode estragar o backup, nunca lê-lo nem trocá-lo por outro.
+- **Um backup por cofre, um aparelho por backup.** Dois aparelhos com o MESMO cofre (um
+  restaurado do outro) e o backup ligado nos dois gravam na mesma pasta e se atropelam; o
+  resultado pode não restaurar. Depois de restaurar num aparelho novo, o backup do antigo deve
+  ser desativado.
 - **Chaves puladas do ratchet.** Mensagens fora de ordem mantêm chaves derivadas em estoque
   (máx. 100, FIFO, sob a MK) até chegarem — janela deliberada de usabilidade, com teto testado.
 
@@ -194,7 +217,7 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
    plaintext parcial/errado. Byte-flip em **toda** posição dos blocos falha (suíte de fuzz).
 2. **Formatos de fio congelados** (`SecureMessage` v1; ratchet v1 e v2): mudanças exigem bump de
    versão com migração; vetores congelados + vetores RFC + interop Python independente na suíte
-   (401 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
+   (446 testes). A **área de extensão** do ratchet v1 (registros depois do claro, dentro do AEAD)
    é a única adição feita a um formato já congelado, e só porque todo leitor v1 publicado ignora
    o que vem depois do tamanho declarado — provado contra o ratchet 1.8.0 de verdade: uma cópia
    congelada dele roda dentro da suíte (`RatchetLegacy180Tests`), e `Tools/cross_version_check.py`
@@ -225,7 +248,7 @@ monorepo do app; o texto exato mostrado ao usuário fica em `RecoveryUI.swift` (
 
 ## 6. Verifique você mesmo
 
-- `swift test` — 401 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
+- `swift test` — 446 testes: vetores RFC 7748/8439/5869, vetores publicados do X-Wing, KAT
   Argon2id cruzado com a referência PHC, fuzz determinístico, propriedades do ratchet (FS, healing
   pós-comprometimento, teto FIFO das chaves puladas, fronteiras e quantização do padding) e da
   elevação pós-quântica (par clássico, atualização no meio, perda, adulteração, rebaixamento),

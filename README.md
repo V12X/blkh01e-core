@@ -22,6 +22,10 @@ de fio que cifram o cofre e as mensagens. A regra de ouro é superfície mínima
   a identidade, no QR e no link — quem a recebeu já envia a **primeira mensagem** elevada.
   Limites em [`THREAT-MODEL.md`](THREAT-MODEL.md) §4.
 - **Anti-metadado:** padding com quantização de 256 bytes dentro do AEAD.
+- **Backup:** o cofre sai do aparelho já cifrado pela frase, em dois formatos: um arquivo único
+  (`VaultArchive`) e um conjunto **incremental** em fatias de tamanho fixo (`VaultBackupSet`),
+  que envia só o que mudou, continua de onde parou e nunca estraga a última cópia completa.
+  Sem teto de tamanho.
 - **Deniabilidade:** suporte a cofre falso com custo de KDF uniforme (sem oráculo de timing).
 
 Detalhes de segurança e limites honestos no [`THREAT-MODEL.md`](THREAT-MODEL.md); como reportar
@@ -30,7 +34,7 @@ falhas no [`SECURITY.md`](SECURITY.md).
 ## Verifique você mesmo
 
 ```bash
-swift test                              # 401 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
+swift test                              # 446 testes (vetores RFC e do X-Wing, fuzzing, propriedades do ratchet)
 python3 Tools/interop_check.py selftest # interop independente em Python (PyCA + argon2-cffi)
 
 # Ratchet e elevação pós-quântica, por uma implementação que não compartilha código com esta:

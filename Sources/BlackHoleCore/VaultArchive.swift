@@ -6,8 +6,11 @@ public enum ArchiveError: Error, Equatable {
     case unsupportedVersion
     case wrongPassphraseOrCorrupt   // AEAD falhou (frase errada ou adulteração) — erro ÚNICO
     case emptyPassphrase
-    case tooLarge                   // acima do teto de RAM do v1
+    case tooLarge                   // acima do teto do v1 (só versões até a 1.11.0 o aplicam)
     case sessionClosed
+    case incomplete                 // conjunto de backup cuja primeira cópia ainda não terminou
+    case damaged                    // conjunto de backup com fatia ausente, truncada ou alterada
+    case interrupted                // quem chamou pediu para parar; o que já foi gravado fica aproveitável
 }
 
 /// Arquivo PORTÁTIL do cofre (`.blkh01e`): a única forma de o conteúdo sobreviver à perda do
@@ -37,10 +40,14 @@ public enum VaultArchive {
     private static let version1: UInt8 = 1
     private static let headerLen = 4 + 1 + 1 + 4 + 4 + 16   // 30
 
-    /// Teto do formato: soma dos corpos. Vale nos DOIS sentidos — o export recusa passar disso, e
-    /// a restauração recusa um arquivo que diga passar (arquivo assim não saiu daqui). Exportar e
-    /// importar são streaming, então o pico de RAM é ~um blob, não o cofre inteiro.
-    public static let maxArchiveBytes = 200_000_000
+    /// O teto que as versões até a 1.11.0 aplicavam (200 MB de corpos), nos dois sentidos. Era o
+    /// teto de RAM de quando o arquivo era montado em memória; exportar e importar viraram
+    /// streaming na 1.2.0 e o número ficou. A partir da 1.12.0 NÃO HÁ teto: o limite é o espaço em
+    /// disco, que é de quem chama conferir (`VaultStore.archiveByteCount`). O que sobra do número
+    /// é um aviso: um arquivo acima dele não abre num app com núcleo anterior à 1.12.0.
+    public static let legacyReaderLimitBytes = 200_000_000
+    @available(*, deprecated, message: "Não há mais teto. Para avisar sobre leitores antigos use legacyReaderLimitBytes.")
+    public static let maxArchiveBytes = legacyReaderLimitBytes
 
     /// Rótulos lógicos (não as chaves derivadas): o diretório vai CIFRADO sob a MK, então os nomes
     /// não vazam; e na importação as chaves de blob são re-derivadas da MK (mesma MK → mesmas chaves).
@@ -125,12 +132,9 @@ public enum VaultArchive {
         // Passe 1 — tamanhos, sem carregar conteúdo.
         var entries: [Entry] = []
         var keys: [(String, String)] = []                  // (label, storageKey) só dos existentes
-        var total = 0
         for label in labels {
             let key = try session.storageKey(label)
             guard let n = try blobs.size(key) else { continue }
-            total += n
-            guard total <= maxArchiveBytes else { throw ArchiveError.tooLarge }
             entries.append(Entry(label: label, size: n))
             keys.append((label, key))
         }
@@ -216,8 +220,11 @@ public enum VaultArchive {
               params.opsLimit <= std.opsLimit,
               params.memLimit <= std.memLimit else { throw ArchiveError.malformed }
 
-        guard let wrappedMK = try readChunk(&reader) else { throw ArchiveError.malformed }
-        guard let sealedDir = try readChunk(&reader) else { throw ArchiveError.malformed }
+        // Estes dois pedaços são lidos ANTES de qualquer autenticação: o comprimento vem de um
+        // arquivo que pode ser hostil, então tem teto. A MK embrulhada tem 60 bytes; o diretório,
+        // umas centenas de bytes por item.
+        guard let wrappedMK = try readChunk(&reader, max: 256) else { throw ArchiveError.malformed }
+        guard let sealedDir = try readChunk(&reader, max: maxDirectoryBytes) else { throw ArchiveError.malformed }
 
         guard let ek = try? KeyDerivation.deriveKey(password: passphrase, salt: salt, params: params),
               var mkData = AEAD.open(wrappedMK, key: ek, aad: header) else {
@@ -234,13 +241,10 @@ public enum VaultArchive {
 
         // Sessão temporária só para re-derivar as chaves de blob (mesma MK → mesmas chaves).
         let session = VaultSession(masterKey: mk)
-        var total = 0
         for e in entries {
             // O tamanho do corpo é conferido contra o que RESTA no arquivo antes de qualquer
-            // alocação, e a soma contra o teto do formato (o export nunca passa dele).
+            // alocação: um diretório que minta o tamanho não faz o leitor reservar memória por ele.
             guard e.size >= 0, e.size <= reader.remaining else { throw ArchiveError.malformed }
-            total += e.size
-            guard total <= maxArchiveBytes else { throw ArchiveError.tooLarge }
             guard let data = try reader.read(e.size) else { throw ArchiveError.malformed }
             try blobs.put(try session.storageKey(e.label), data)
         }
@@ -253,11 +257,15 @@ public enum VaultArchive {
 
     // MARK: - Helpers
 
-    /// Lê `[u32 len][bytes]` com verificação de limites (nada de leitura fora do arquivo).
-    private static func readChunk<R: ArchiveReader>(_ r: inout R) throws -> Data? {
+    /// Teto do diretório selado de um arquivo `.blkh01e` (lido antes de autenticar).
+    static let maxDirectoryBytes = 64 * 1024 * 1024
+
+    /// Lê `[u32 len][bytes]` com verificação de limites (nada de leitura fora do arquivo, e não
+    /// mais do que `max`).
+    private static func readChunk<R: ArchiveReader>(_ r: inout R, max: Int) throws -> Data? {
         guard let lenD = try r.read(4) else { return nil }
         let len = Int(readU32(lenD))
-        guard len >= 0, len <= r.remaining else { return nil }
+        guard len >= 0, len <= max, len <= r.remaining else { return nil }
         return try r.read(len)
     }
 
